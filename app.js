@@ -17,7 +17,7 @@
 'use strict';
 (() => {
   // ---------- 常數 ----------
-  const APP_VERSION = '0.10.0';
+  const APP_VERSION = '0.11.0';
   const NB_KEY = 'timingpad.notebook.v2';
   const UI_KEY = 'timingpad.ui.v2';
   const OLD_DOC_KEY = 'timingpad.doc.v1';
@@ -2666,53 +2666,102 @@
     }
   }
 
+  // 畫面多久更新一次（毫秒）。墨水就算馬上畫好，也要等下一次畫面更新才看得到；
+  // iPad 開著低耗電模式時 Safari 把畫面更新限制在 30 Hz，手寫會明顯延遲。
+  // 每次下筆量幾格：預測往前補多遠跟著調整，太低就提醒一次
+  let frameMs = 16.7;
+  let frameProbing = false;
+  let slowProbes = 0;
+  let slowWarned = false;
+
+  function probeFrames(pointerType) {
+    if (frameProbing || document.visibilityState !== 'visible') return;
+    frameProbing = true;
+    const ts = [];
+    const step = (t) => {
+      ts.push(t);
+      if (ts.length < 8 && t - ts[0] < 400) {
+        requestAnimationFrame(step);
+        return;
+      }
+      frameProbing = false;
+      if (ts.length < 3) return;
+      const d = [];
+      for (let i = 1; i < ts.length; i++) d.push(ts[i] - ts[i - 1]);
+      d.sort((x, y) => x - y);
+      const med = d[d.length >> 1];
+      if (!(med > 2 && med < 200)) return;
+      frameMs = frameMs * 0.5 + med * 0.5;
+      slowProbes = med >= 28 ? slowProbes + 1 : 0;
+      if (slowProbes >= 3 && !slowWarned && pointerType === 'pen') {
+        slowWarned = true;
+        flash(`畫面每秒只更新約 ${Math.round(1000 / med)} 次，手寫會明顯延遲。iPad 開著低耗電模式（電池圖示是黃色）時會這樣，到「設定 → 電池」關掉會順很多。`, 12000);
+      }
+    };
+    requestAnimationFrame(step);
+  }
+
   // 筆尖預測：墨水到畫面上會比筆尖晚幾十毫秒，先往前畫一小段補上，下一次事件再用真的位置取代。
-  // 瀏覽器有給預測（iOS 18.2 起的 Safari、Chrome）就用它的；沒有就用最近的速度自己推
+  // 瀏覽器有給預測（iOS 18.2 起的 Safari、Chrome）就用它的；沒有就用最近幾個事件的速度自己推
   function predictTail(e) {
     if (!ui.predict || !act || !act.hist) return [];
     const out = [];
+    const h = act.hist;
+    const n = h.length;
+    const b = h[n - 1];
     if (typeof e.getPredictedEvents === 'function') {
       const evs = e.getPredictedEvents();
-      const h0 = act.hist[act.hist.length - 1];
-      let px = h0 ? h0.x : e.clientX;
-      let py = h0 ? h0.y : e.clientY;
+      dgT.sysN += evs.length;
+      let px = b.x;
+      let py = b.y;
       let len = 0;
       for (const pe of evs) {
         len += Math.hypot(pe.clientX - px, pe.clientY - py);
-        if (len > 48 || out.length >= 8) break;
+        if (len > 60 || out.length >= 8) break;
         px = pe.clientX;
         py = pe.clientY;
         out.push(toPage(px, py));
       }
       if (out.length) {
         dgS.predSrc = '系統';
+        dgT.predSys++;
         return out;
       }
     }
-    const h = act.hist;
-    const n = h.length;
+    dgT.predNone++;
     if (n < 3) return out;
-    const b = h[n - 1];
+    // 最近兩步（一步是一個 Pencil 事件，約 8 到 16 ms）：轉彎或正在減速（快收筆）就不預測，
+    // 免得多畫出一小段又縮回去
+    const c = h[n - 2];
+    const d = h[n - 3];
+    const lx = b.x - c.x;
+    const ly = b.y - c.y;
+    const mx = c.x - d.x;
+    const my = c.y - d.y;
+    const ll = Math.hypot(lx, ly);
+    const ml = Math.hypot(mx, my);
+    if (ll < 0.5 || ml < 0.5) return out;
+    if ((lx * mx + ly * my) / (ll * ml) < 0.85) return out;
+    const ldt = b.t - c.t;
+    const mdt = c.t - d.t;
+    if (ldt > 0 && mdt > 0 && ll / ldt < (ml / mdt) * 0.6) return out;
+    // 速度：取大約最近 18 ms 以上的位移，比單一步穩
     let i = n - 2;
-    while (i > 0 && b.t - h[i].t < 24) i--;
+    while (i > 0 && b.t - h[i].t < 18) i--;
     const a = h[i];
     const dt = b.t - a.t;
-    if (!(dt >= 6 && dt <= 80)) return out;
+    if (!(dt >= 6 && dt <= 90)) return out;
     const vx = (b.x - a.x) / dt;
     const vy = (b.y - a.y) / dt;
     const sp = Math.hypot(vx, vy);            // CSS 像素／毫秒
     if (sp < 0.08) return out;                // 慢的時候墨水跟得上，不用預測
-    // 轉彎或正在減速（快收筆）時不預測，免得多出一小段又縮回去
-    const c = h[n - 2];
-    const lx = b.x - c.x;
-    const ly = b.y - c.y;
-    const ll = Math.hypot(lx, ly);
-    const ldt = b.t - c.t;
-    if (ll < 0.3 || (lx * vx + ly * vy) / (ll * sp) < 0.85) return out;
-    if (ldt > 0 && ll / ldt < sp * 0.6) return out;
-    const len = Math.min(sp * 14, 28);
+    // 往前補多久：畫面更新越慢補越多（120 Hz 約 11 ms、60 Hz 約 16 ms、30 Hz 約 26 ms）
+    const horizon = clamp(frameMs * 0.6 + 6, 10, 28);
+    const len = Math.min(sp * horizon, 40);
     out.push(toPage(b.x + (vx / sp) * len, b.y + (vy / sp) * len));
     dgS.predSrc = '自算';
+    dgT.predNone--;
+    dgT.predOwn++;
     return out;
   }
 
@@ -2723,7 +2772,7 @@
   let diagTimer = 0;
   // 目前這一筆（或上一筆）的數字
   let dgS = { t0: 0, t1: 0, moves: 0, pts: 0, delaySum: 0, delayMax: 0, delayN: 0, hSum: 0, hMax: 0, frames: 0, fMax: 0, fLong: 0, predSrc: '', type: '' };
-  const dgT = { down: 0, up: 0, cancel: 0, palm: 0, touchPd: 0, draws: 0, dSum: 0, dMax: 0, fN: 0, fSum: 0, fMax: 0, fLast: 0 };
+  const dgT = { down: 0, up: 0, cancel: 0, palm: 0, touchPd: 0, draws: 0, dSum: 0, dMax: 0, fN: 0, fSum: 0, fMax: 0, fLast: 0, predSys: 0, predOwn: 0, predNone: 0, sysN: 0 };
   let dgLast = null;
 
   function diagStrokeStart(type) {
@@ -2773,6 +2822,8 @@
       `存檔 ${useIdb ? 'IndexedDB' : 'localStorage'}${storageFull ? '（存不進去）' : ''}`,
       `合併事件 ${coal ? '有' : '無'}  系統預測 ${predApi ? '有' : '無'}  預測 ${ui.predict ? '開' : '關'}`,
       `畫面更新 ${Math.round(fps)} Hz，最慢一格 ${Math.round(dgT.fMax)} ms`,
+      ...(fps > 0 && fps <= 40 ? ['⚠ 畫面更新偏低：低耗電模式會限制在 30 Hz'] : []),
+      `開啟方式 ${navigator.standalone === true || (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) ? '主畫面 App' : '瀏覽器分頁'}  下筆時量到每格 ${f1(frameMs)} ms`,
       `主畫面重畫 ${dgT.draws} 次，平均 ${f1(dgT.draws ? dgT.dSum / dgT.draws : 0)} 最慢 ${f1(dgT.dMax)} ms`,
     ];
     const s = dgLast;
@@ -2789,6 +2840,7 @@
     }
     lines.push(
       '── 累計 ──',
+      `預測 系統 ${dgT.predSys}  自算 ${dgT.predOwn}  沒預測 ${dgT.predNone}  系統給的點 ${dgT.sysN}`,
       `下筆 ${dgT.down}  抬筆 ${dgT.up}  取消 ${dgT.cancel}  手掌忽略 ${dgT.palm}  擋觸控預設 ${dgT.touchPd}`,
     );
     return lines.join('\n');
@@ -4853,22 +4905,20 @@
     addPoint(e, e.pointerType);
     if (diagOn) diagStrokeStart(e.pointerType);
     inkBegin(act.s);
+    probeFrames(e.pointerType);
   }
 
   function moveAct(e) {
     const v = V();
     if (act.kind === 'draw') {
       const evs = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [];
-      const h = act.hist;
-      for (const ce of evs) {
-        addPoint(ce, e.pointerType);
-        h.push({ x: ce.clientX, y: ce.clientY, t: ce.timeStamp });
-      }
+      for (const ce of evs) addPoint(ce, e.pointerType);
       // 合併事件不一定包含最新的位置，補上這個事件本身（重複的點會被濾掉）
       addPoint(e, e.pointerType);
-      const lh = h[h.length - 1];
-      if (lh.x !== e.clientX || lh.y !== e.clientY) h.push({ x: e.clientX, y: e.clientY, t: e.timeStamp });
-      if (h.length > 16) h.splice(0, h.length - 16);
+      // 預測用的歷史：一個事件記一筆
+      const h = act.hist;
+      h.push({ x: e.clientX, y: e.clientY, t: e.timeStamp });
+      if (h.length > 8) h.shift();
       dgS.pts += evs.length || 1;
       // 不重畫主畫面：新的線段疊上墨水層，尾巴和預測畫在筆尖小畫布
       if (live) {
@@ -5861,6 +5911,8 @@
     get live() { return live; },
     get inkStale() { return inkStale; },
     get inkBox() { return inkBox; },
+    get frameMs() { return frameMs; },
+    set frameMs(v) { frameMs = v; },
     insertShape,
     diagramText,
     setMode,
