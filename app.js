@@ -22,7 +22,7 @@
 'use strict';
 (() => {
   // ---------- 常數 ----------
-  const APP_VERSION = '0.18.0';
+  const APP_VERSION = '0.18.1';
   const NB_KEY = 'timingpad.notebook.v2';
   const UI_KEY = 'timingpad.ui.v2';
   const OLD_DOC_KEY = 'timingpad.doc.v1';
@@ -581,7 +581,7 @@
     mono: { c: '#1d2b3a', s: 2 },
     hl: { c: '#f5c400', s: 2 },
     eraser: { m: 'object', s: 2 },  // m：'pixel' 像素橡皮擦（擦掉碰到的部分）｜'object' 物件橡皮擦（整條刪除）
-    eraserBack: true,      // 橡皮擦停用約 2 秒就換回上一支筆
+    eraserBack: true,      // 橡皮擦停用約 1 秒就換回上一支筆
     penOnly: false,
     penSeen: false,
     predict: true,         // 筆尖預測：墨水往前多畫一小段，補上畫面延遲
@@ -7490,7 +7490,7 @@
   // 選工具時順便打開畫筆
   // 橡皮擦用完自動換回上一支筆：選了橡皮擦以後，畫布上沒有手指、Pencil 碰著，也沒開選單，
   // 超過 ERASER_BACK_MS 就換回去。擦的時候、捲動或縮放時、開著橡皮擦的選單時都不算
-  const ERASER_BACK_MS = 2000;
+  const ERASER_BACK_MS = 1000;
   let ebPrev = 'pen';
   let ebTimer = 0;
   const ebDown = new Set();
@@ -7668,7 +7668,7 @@
         },
       },
       {
-        label: '橡皮擦用完自動換回上一支筆（約 2 秒）',
+        label: '橡皮擦用完自動換回上一支筆（約 1 秒）',
         sw: ui.eraserBack,
         keep: true,
         run: (b) => {
