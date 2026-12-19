@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light">
+<meta name="theme-color" content="#1c1c1e">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="TimingPad">
+<title>TimingPad 筆記</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<!-- ================= 筆記：無邊際畫布（版面仿無邊記） ================= -->
+<div id="notebook">
+  <header id="topbar">
+    <div class="tb-side">
+      <button type="button" id="titleBtn" class="title-btn" title="筆記選單：改名、開檔、存檔">
+        <span id="nbTitle">未命名筆記</span>
+        <span class="chev"><svg viewBox="0 0 24 24"><path d="M7.5 10l4.5 4.5 4.5-4.5"/></svg></span>
+      </button>
+    </div>
+    <div class="tb-center">
+      <!-- 圖示照無邊記的排列：畫筆、便利貼、形狀、文字框、媒體，最後是時序圖 -->
+      <button type="button" id="markupBtn" class="ic" title="畫筆：開啟時畫圖，關閉時可以選取、移動（P／V）" aria-label="畫筆">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M7.7 17.3 12 5.9l4.3 11.4q-4.3 2-8.6 0z"/><path d="M12 5.9l1.45 3.85q-1.45.6-2.9 0z" class="fill"/></svg>
+      </button>
+      <button type="button" id="addSticky" class="ic" title="便利貼" aria-label="便利貼">
+        <svg viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="17" height="17" rx="3.2"/><path d="M7.5 9h9M7.5 12.5h9M7.5 16h5.5"/></svg>
+      </button>
+      <button type="button" id="addShape" class="ic" title="形狀：方框、狀態、邏輯閘、DFF、MUX" aria-label="形狀">
+        <svg viewBox="0 0 24 24"><path d="M14.16 10.5A6 6 0 1 0 10.5 14.16"/><rect x="10.5" y="10.5" width="10.5" height="10.5" rx="2.2"/></svg>
+      </button>
+      <button type="button" id="addText" class="ic" title="文字框" aria-label="文字框">
+        <svg viewBox="0 0 24 24"><path d="M3 9.6V7.2A2.7 2.7 0 0 1 5.7 4.5h12.6A2.7 2.7 0 0 1 21 7.2v2.4M3 14.4v2.4a2.7 2.7 0 0 0 2.7 2.7h12.6a2.7 2.7 0 0 0 2.7-2.7v-2.4"/><text x="12" y="15.9" class="glyph">字</text></svg>
+      </button>
+      <button type="button" id="addImage" class="ic" title="匯入圖片（也可以直接拖進來或貼上）" aria-label="匯入圖片">
+        <svg viewBox="0 0 24 24"><path d="M6.5 6.5V5.4A1.9 1.9 0 0 1 8.4 3.5h11.2a1.9 1.9 0 0 1 1.9 1.9v8.7a1.9 1.9 0 0 1-1.9 1.9h-1.1"/><rect x="2.5" y="7.5" width="16" height="13" rx="2"/><circle cx="7.3" cy="11.5" r="1.4"/><path d="m3 18.6 4.4-3.8 3.1 2.6 3.2-3.2 4.3 4.2"/></svg>
+      </button>
+      <button type="button" id="addTiming" class="ic" title="插入時序圖" aria-label="插入時序圖">
+        <svg viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="16" rx="3"/><path d="M5.5 14.5h2.7V9.5h3.6v5h3.6v-5h3.1"/></svg>
+      </button>
+    </div>
+    <div class="tb-side right">
+      <button type="button" id="undoTop" class="ic" title="復原（Ctrl+Z）" aria-label="復原">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M9 9.5h5a3.2 3.2 0 0 1 0 6.4h-3.5M11.2 7.2 9 9.5l2.2 2.3"/></svg>
+      </button>
+      <button type="button" id="shareBtn" class="ic" title="拷貝圖片、匯出、存檔" aria-label="分享">
+        <svg viewBox="0 0 24 24"><path d="M12 3.5v11M8 7.5l4-4 4 4M8.5 10.5H6v10h12v-10h-2.5"/></svg>
+      </button>
+      <button type="button" id="newBtn" class="ic" title="新筆記" aria-label="新筆記">
+        <svg viewBox="0 0 24 24"><path d="M12.5 4H5.5A1.5 1.5 0 0 0 4 5.5v13A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V11.5"/><path d="M10 14l.7-3.1 7.6-7.6 2.4 2.4-7.6 7.6z"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div id="stage">
+    <canvas id="sketchCanvas"></canvas>
+
+    <!-- 右側浮動筆盒 -->
+    <div id="palette" role="toolbar" aria-label="筆盒">
+      <div class="pal-row">
+        <button type="button" id="skUndo" class="pal-round" title="復原（Ctrl+Z）" aria-label="復原">
+          <svg viewBox="0 0 24 24"><path d="M9 14 4.5 9.5 9 5"/><path d="M4.5 9.5H14a5.5 5.5 0 0 1 0 11h-3"/></svg>
+        </button>
+        <button type="button" id="skRedo" class="pal-round" title="重做（Ctrl+Y）" aria-label="重做">
+          <svg viewBox="0 0 24 24"><path d="m15 14 4.5-4.5L15 5"/><path d="M19.5 9.5H10a5.5 5.5 0 0 0 0 11h3"/></svg>
+        </button>
+      </div>
+      <div class="pal-tools">
+        <!-- 筆尖朝左平放，選中的那支會往左伸出來；--tip 是這支筆目前的顏色 -->
+        <button type="button" class="pen" data-sk-tool="pen" title="筆：Pencil 用力會變粗；再點一下換粗細（P）" aria-label="筆">
+          <svg viewBox="0 0 130 28" aria-hidden="true">
+            <path class="body" d="M40 7.5h88v13H40z"/>
+            <path class="body" d="M40 7.5 16 12.4v3.2l24 4.9z"/>
+            <path class="tip" d="M16 12.4 7 13.6v.8l9 1.2z"/>
+            <rect class="band" x="44" y="7.5" width="3" height="13"/>
+            <path class="shine" d="M47 9.4h80"/>
+          </svg>
+        </button>
+        <button type="button" class="pen" data-sk-tool="mono" title="單線筆：粗細固定；再點一下換粗細（M）" aria-label="單線筆">
+          <svg viewBox="0 0 130 28" aria-hidden="true">
+            <path class="body" d="M42 7.5h86v13H42z"/>
+            <path class="body" d="M42 7.5 24 11.6v4.8l18 4.1z"/>
+            <rect class="body" x="18" y="12" width="7" height="4" rx="0.6"/>
+            <rect class="tip" x="7" y="13.1" width="11.5" height="1.8" rx="0.9"/>
+            <rect class="band" x="46" y="7.5" width="2.5" height="13"/>
+            <path class="shine" d="M49 9.4h78"/>
+          </svg>
+        </button>
+        <button type="button" class="pen" data-sk-tool="hl" title="螢光筆；再點一下換粗細（H）" aria-label="螢光筆">
+          <svg viewBox="0 0 130 28" aria-hidden="true">
+            <path class="body" d="M38 6h90v16H38z"/>
+            <path class="body" d="M38 6 24 9v10l14 3z"/>
+            <path class="tip" d="M8 10.2 24 9v10l-16-3.2z"/>
+            <rect class="band" x="43" y="6" width="7" height="16"/>
+            <path class="shine" d="M51 8.2h76"/>
+          </svg>
+        </button>
+        <button type="button" class="pen" data-sk-tool="eraser" title="橡皮擦：再點一下選像素或物件橡皮擦與大小（E）" aria-label="橡皮擦">
+          <svg viewBox="0 0 130 28" aria-hidden="true">
+            <path class="body" d="M34 6.5h94v15H34z"/>
+            <rect x="6" y="7" width="24" height="14" rx="4" fill="#f4a7ad"/>
+            <rect x="6" y="7" width="24" height="4" rx="2" fill="#f8c4c8"/>
+            <rect class="body" x="27" y="6.5" width="8" height="15" rx="1"/>
+            <path class="shine" d="M36 8.6h91"/>
+          </svg>
+        </button>
+        <button type="button" class="pen" data-sk-tool="lasso" title="套索：圈住手寫就能移動、複製、刪除、改顏色（L）" aria-label="套索">
+          <svg viewBox="0 0 130 28" aria-hidden="true">
+            <defs><pattern id="lassoHatch" width="3.6" height="3.6" patternUnits="userSpaceOnUse" patternTransform="rotate(40)"><rect width="1.8" height="3.6" fill="#d1d1d6"/></pattern></defs>
+            <path class="body" d="M40 7.5h88v13H40z"/>
+            <path d="M40 7.5 9 13.2v1.6l31 5.7z" fill="url(#lassoHatch)" stroke="#8e8e93" stroke-width="0.6"/>
+            <path class="shine" d="M43 9.4h84"/>
+          </svg>
+        </button>
+      </div>
+      <div id="skColors" class="pal-colors" role="group" aria-label="顏色"></div>
+      <button type="button" id="palMore" class="pal-round" title="更多設定" aria-label="更多設定">
+        <svg viewBox="0 0 24 24"><path d="M6 12h.01M12 12h.01M18 12h.01" stroke-width="3"/></svg>
+      </button>
+    </div>
+
+    <!-- 左下：縮放 -->
+    <div class="float-pill left">
+      <button type="button" id="zoomBtn" class="zoom-btn" title="縮放比例">100%</button>
+      <button type="button" id="fitBtn" class="ic" title="縮放到看得見全部內容" aria-label="看全部">
+        <svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
+      </button>
+    </div>
+    <!-- 右下：連線（畫會黏住的箭頭）、格點，照無邊記 -->
+    <div class="float-pill right">
+      <button type="button" id="arrowBtn" class="ic" title="連線：從一個方塊拖到另一個，箭頭就會黏住（A）" aria-label="連線">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="5.5" r="2.3"/><circle cx="5.5" cy="18" r="2.3"/><circle cx="18.5" cy="18" r="2.3"/><path d="M10.9 7.6 6.6 15.9M13.1 7.6l4.3 8.3"/><path d="M8.6 18h6.8" stroke-dasharray="0.01 2.6" stroke-width="2"/></svg>
+      </button>
+      <button type="button" id="gridBtn" class="ic" title="顯示／隱藏格點" aria-label="格點">
+        <svg viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="17" height="17" rx="2.5"/><path d="M8.5 8.5h.01M12 8.5h.01M15.5 8.5h.01M8.5 12h.01M12 12h.01M15.5 12h.01M8.5 15.5h.01M12 15.5h.01M15.5 15.5h.01" stroke-width="2.2"/></svg>
+      </button>
+    </div>
+
+    <div id="selBar" class="sel-bar" hidden>
+      <button type="button" data-sa="text">文字</button>
+      <button type="button" data-sa="style">樣式</button>
+      <button type="button" data-sa="dup">複製</button>
+      <button type="button" data-sa="front">移到最上層</button>
+      <button type="button" data-sa="back">移到最下層</button>
+      <button type="button" data-sa="del" class="danger">刪除</button>
+      <button type="button" data-la="copy" hidden>拷貝成圖片</button>
+      <button type="button" data-la="dup" hidden>複製</button>
+      <button type="button" data-la="del" class="danger" hidden>刪除</button>
+    </div>
+    <div id="dropHint" class="drop-hint" hidden>放開就加入圖片</div>
+    <div id="hint" class="toast" role="status" aria-live="polite"></div>
+  </div>
+</div>
+
+<div id="pop" class="pop" hidden></div>
+
+<!-- ================= 時序圖編輯器（從筆記點進來） ================= -->
+<div id="editor" role="dialog" aria-label="時序圖編輯器">
+  <header id="toolbar">
+    <div class="tb-group">
+      <button type="button" id="doneBtn" class="primary" title="回到筆記">完成</button>
+      <span id="docTitle" class="doc-title" role="button" tabindex="0" title="時序圖設定"></span>
+    </div>
+    <div class="tb-group">
+      <button type="button" data-add="clock" title="新增時脈">＋CLK</button>
+      <button type="button" data-add="bit" title="新增訊號線">＋SIG</button>
+      <button type="button" data-add="bus" title="新增匯流排">＋BUS</button>
+    </div>
+    <div class="tb-group seg" id="tools" role="group" aria-label="SIG 畫筆">
+      <button type="button" data-tool="toggle" title="點一下在 0／1 間切換（T）">切換</button>
+      <button type="button" data-tool="1" title="畫 1（1）">1</button>
+      <button type="button" data-tool="0" title="畫 0（0）">0</button>
+      <button type="button" data-tool="z" title="畫 Z 高阻抗（Z）">Z</button>
+      <button type="button" data-tool="x" title="畫 X 未知（X）">X</button>
+    </div>
+    <div class="tb-group">
+      <button type="button" id="undoBtn" title="復原（Ctrl+Z）">↶ 復原</button>
+      <button type="button" id="redoBtn" title="重做（Ctrl+Y）">↷ 重做</button>
+    </div>
+    <div class="tb-group">
+      <button type="button" id="zoomOut" title="縮小">縮小</button>
+      <button type="button" id="zoomIn" title="放大">放大</button>
+    </div>
+    <div class="tb-group">
+      <button type="button" id="copyTextBtn" title="複製 WaveDrom 文字，可以直接貼給 Claude">複製文字</button>
+      <button type="button" id="pngBtn">PNG</button>
+      <button type="button" id="svgBtn">SVG</button>
+      <button type="button" id="settingsBtn">⚙ 設定</button>
+      <button type="button" id="deleteBtn" class="danger">刪除</button>
+    </div>
+  </header>
+
+  <main id="board">
+    <div id="grid">
+      <div id="corner">訊號</div>
+      <svg id="ruler" xmlns="http://www.w3.org/2000/svg"></svg>
+      <div id="names"></div>
+      <svg id="wave" xmlns="http://www.w3.org/2000/svg"></svg>
+    </div>
+  </main>
+
+  <footer id="edHint" class="hint"></footer>
+</div>
+
+<dialog id="dlg">
+  <div id="dlgTitle" class="dlg-head" tabindex="-1" autofocus></div>
+  <div id="dlgBody"></div>
+  <div id="dlgActions" class="dlg-actions"></div>
+</dialog>
+
+<input type="file" id="imageInput" accept="image/*" hidden>
+<input type="file" id="fileInput" accept="application/json,.json" hidden>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,4868 @@
+/* TimingPad — iPad 無邊際手寫筆記＋可編輯時序圖（PWA）
+ *
+ * 筆記檔（.timingpad.json）：
+ *   { app:'TimingPad', version:2, title, strokes:[...], items:[...] }
+ *   stroke：{ t:'pen'|'mono'|'hl', c:顏色, w:粗細, pr:1 表示依 Pencil 壓力變粗細, p:[x, y, 壓力, ...] }（頁面座標）
+ *   item  ：{ id, type:'timing', x, y, doc }（時序圖卡片左上角的頁面座標）
+ *
+ * 時序圖 doc：
+ *   { title, cycles, sub, slotW, signals:[...] }
+ *   cycles：時間格數（尺規上的 1、2、3…）；sub：每格細分幾份；slotW：每個細分格的寬度（px），
+ *           同時決定時序圖放在筆記上的大小
+ *   signal：
+ *     clock { period, duty(%), offset, arrow }   period 與 offset 以「格」為單位
+ *     bit   { v: ['0'|'1'|'z'|'x', ...] }        長度 = cycles * sub
+ *     bus   { segs: [{ s, e, k:'v'|'z'|'x', v }] } 以細分格為單位、首尾相接蓋滿整條
+ */
+'use strict';
+(() => {
+  // ---------- 常數 ----------
+  const APP_VERSION = '0.8.0';
+  const NB_KEY = 'timingpad.notebook.v2';
+  const UI_KEY = 'timingpad.ui.v2';
+  const OLD_DOC_KEY = 'timingpad.doc.v1';
+  const OLD_SKETCH_KEY = 'timingpad.sketch.v1';
+  const ROW_H = 44;
+  const NAME_W = 132;
+  const RULER_H = 28;
+  const CARD_PAD = 16;       // 時序圖卡片（匯出圖）的外邊距
+  const CARD_TITLE_H = 30;   // 有標題時，標題列的高度
+  const MIN_SW = 4;
+  const MAX_SW = 96;
+  const DEFAULT_SW = 22;
+  const MAX_HISTORY = 200;
+  const INK = '#1d2b3a';
+  const COLORS = ['#1d2b3a', '#c0392b', '#1f6feb', '#1a7f37', '#9a6700', '#8250df'];
+  // 筆盒的預設顏色（排法照無邊記：黃、黑、紅、藍、綠，最後一格是自選色）
+  const SK_COLORS = ['#f5c400', '#1d2b3a', '#d93025', '#1f6feb', '#1a7f37'];
+  const HEX = /^#[0-9a-f]{6}$/i;
+  const SK_SIZES = [1, 1.5, 3, 6, 10];      // 筆的五種粗細（照無邊記，再點一下筆可以選）
+  const ERASE_SIZES = [3, 6, 10, 16, 26];   // 橡皮擦的五種半徑（螢幕像素）
+  // 便利貼的顏色（照無邊記：黃、綠、藍、粉紅、紫、橘）
+  const STICKY_COLORS = ['#fbe38e', '#bfe8b0', '#b9dcfb', '#fac4d6', '#d9c8f5', '#fcd1a4'];
+  const SK_MIN_K = 0.15;
+  const SK_MAX_K = 5;
+  const FONT = "-apple-system, 'Segoe UI', 'Noto Sans TC', 'Microsoft JhengHei', sans-serif";
+  const MONO = "ui-monospace, Menlo, Consolas, 'Courier New', monospace";
+  const BIT_VALUES = ['0', '1', 'z', 'x'];
+  const TYPE_LABEL = { clock: 'CLK', bit: 'SIG', bus: 'BUS' };
+
+  const $ = (sel) => document.querySelector(sel);
+  // 筆記
+  const stage = $('#stage');
+  const canvas = $('#sketchCanvas');
+  const sctx = canvas.getContext('2d');
+  const hintEl = $('#hint');
+  const zoomBtn = $('#zoomBtn');
+  // 編輯器
+  const board = $('#board');
+  const ruler = $('#ruler');
+  const wave = $('#wave');
+  const names = $('#names');
+  const edHintEl = $('#edHint');
+  // 共用
+  const fileInput = $('#fileInput');
+  const dlg = $('#dlg');
+  const dlgTitle = $('#dlgTitle');
+  const dlgBody = $('#dlgBody');
+  const dlgActions = $('#dlgActions');
+
+  const IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const TOUCH = navigator.maxTouchPoints > 0 || matchMedia('(pointer: coarse)').matches;
+
+  // ---------- 小工具 ----------
+  const uid = () => Math.random().toString(36).slice(2, 9);
+  const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+  const num = (v, lo, hi, dflt) => {
+    if (v === '' || v == null) return dflt;
+    const n = Number(v);
+    return Number.isFinite(n) ? clamp(n, lo, hi) : dflt;
+  };
+  const int = (v, lo, hi, dflt) => Math.round(num(v, lo, hi, dflt));
+  const r1 = (n) => Math.round(n * 10) / 10;
+  const r2 = (n) => Math.round(n * 100) / 100;
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const deepCopy = (o) => JSON.parse(JSON.stringify(o));
+
+  function distToSeg(px, py, ax, ay, bx, by) {
+    const dx = bx - ax;
+    const dy = by - ay;
+    const len2 = dx * dx + dy * dy;
+    const t = len2 ? clamp(((px - ax) * dx + (py - ay) * dy) / len2, 0, 1) : 0;
+    return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+  }
+
+  // =====================================================================
+  //  時序圖資料
+  // =====================================================================
+  function sampleDoc() {
+    const cycles = 16;
+    const sub = 2;
+    const n = cycles * sub;
+    const sdiBits = [1, 0, 1, 0, 0, 1, 0, 1, 0, 0, 1, 1, 1];
+    const sdoBits = [0, 1, 1, 0, 1, 0, 0, 1];
+    const fill = (f) => Array.from({ length: n }, (_, i) => f(i));
+    return {
+      title: 'SPI 範例',
+      cycles,
+      sub,
+      slotW: DEFAULT_SW,
+      signals: [
+        { id: uid(), type: 'bit', name: 'CS', color: INK, v: fill((i) => (i < 2 || i >= 30 ? '1' : '0')) },
+        { id: uid(), type: 'clock', name: 'SCLK', color: '#1f6feb', period: 1, duty: 50, offset: 0, arrow: 'rise' },
+        { id: uid(), type: 'bit', name: 'SDI', color: INK,
+          v: fill((i) => (i < 3 || i >= 29 ? 'z' : String(sdiBits[(i - 3) >> 1]))) },
+        { id: uid(), type: 'bit', name: 'SDO', color: INK,
+          v: fill((i) => (i < 3 || i >= 29 ? 'z' : i < 13 ? 'x' : String(sdoBits[(i - 13) >> 1]))) },
+        { id: uid(), type: 'bus', name: 'DATA[7:0]', color: '#1a7f37',
+          segs: [
+            { s: 0, e: 3, k: 'z', v: '' },
+            { s: 3, e: 19, k: 'v', v: '0xA5' },
+            { s: 19, e: 29, k: 'v', v: '0x3C' },
+            { s: 29, e: 32, k: 'z', v: '' },
+          ] },
+      ],
+    };
+  }
+
+  function blankDoc() {
+    const cycles = 16;
+    const sub = 2;
+    return {
+      title: '',
+      cycles,
+      sub,
+      slotW: DEFAULT_SW,
+      signals: [
+        { id: uid(), type: 'clock', name: 'CLK', color: '#1f6feb', period: 1, duty: 50, offset: 0, arrow: 'rise' },
+        { id: uid(), type: 'bit', name: 'SIG1', color: INK, v: Array(cycles * sub).fill('0') },
+      ],
+    };
+  }
+
+  function fitLen(v, n, fill) {
+    const out = v.slice(0, n);
+    const last = out.length ? out[out.length - 1] : fill;
+    while (out.length < n) out.push(last);
+    return out;
+  }
+
+  // 把 BUS 段落整理成「依序、不重疊、蓋滿 [0, n)」
+  function fixSegs(segs, n) {
+    const list = (Array.isArray(segs) ? segs : [])
+      .map((g) => ({
+        s: Math.round(Number(g.s)),
+        e: Math.round(Number(g.e)),
+        k: ['v', 'z', 'x'].includes(g.k) ? g.k : 'v',
+        v: String(g.v ?? ''),
+      }))
+      .filter((g) => Number.isFinite(g.s) && Number.isFinite(g.e))
+      .sort((a, b) => a.s - b.s);
+    const out = [];
+    let pos = 0;
+    for (const g of list) {
+      const s = Math.max(g.s, pos);
+      const e = Math.min(g.e, n);
+      if (e <= s) continue;
+      if (s > pos) {
+        if (out.length) out[out.length - 1].e = s;
+        else out.push({ s: pos, e: s, k: 'v', v: '' });
+      }
+      out.push({ ...g, s, e });
+      pos = e;
+    }
+    if (pos < n) {
+      if (out.length) out[out.length - 1].e = n;
+      else out.push({ s: 0, e: n, k: 'v', v: '' });
+    }
+    return out;
+  }
+
+  function normalizeDoc(d) {
+    if (!d || typeof d !== 'object' || !Array.isArray(d.signals)) throw new Error('不是 TimingPad 的時序圖');
+    const out = {
+      title: String(d.title ?? ''),
+      cycles: int(d.cycles, 1, 512, 16),
+      sub: [1, 2, 4].includes(Number(d.sub)) ? Number(d.sub) : 2,
+      slotW: int(d.slotW, MIN_SW, MAX_SW, DEFAULT_SW),
+      signals: [],
+    };
+    const n = out.cycles * out.sub;
+    const seen = new Set();
+    for (const s of d.signals) {
+      if (!s || typeof s !== 'object') continue;
+      let id = typeof s.id === 'string' && s.id ? s.id : uid();
+      while (seen.has(id)) id = uid();
+      seen.add(id);
+      const base = {
+        id,
+        name: String(s.name ?? ''),
+        color: /^#[0-9a-f]{6}$/i.test(s.color) ? s.color : INK,
+      };
+      if (s.type === 'clock') {
+        out.signals.push({
+          ...base,
+          type: 'clock',
+          period: num(s.period, 0.1, 1000, 1),
+          duty: num(s.duty, 1, 99, 50),
+          offset: num(s.offset, -1000, 1000, 0),
+          arrow: ['rise', 'fall', 'none'].includes(s.arrow) ? s.arrow : 'rise',
+        });
+      } else if (s.type === 'bit') {
+        const v = Array.isArray(s.v) ? s.v.map((x) => (BIT_VALUES.includes(x) ? x : 'x')) : [];
+        out.signals.push({ ...base, type: 'bit', v: fitLen(v, n, '0') });
+      } else if (s.type === 'bus') {
+        out.signals.push({ ...base, type: 'bus', segs: fixSegs(s.segs, n) });
+      }
+    }
+    return out;
+  }
+
+  // 改時間格數或細分數時，把既有內容換算到新的細分格
+  function resampleDoc(d, newCycles, newSub) {
+    const a = d.sub;
+    const oldN = d.cycles * a;
+    const n = newCycles * newSub;
+    for (const s of d.signals) {
+      if (s.type === 'bit') {
+        const v = [];
+        for (let i = 0; i < n; i++) {
+          const oi = Math.floor(((i + 0.5) * a) / newSub);
+          v.push(s.v[Math.min(oi, oldN - 1)]);
+        }
+        s.v = v;
+      } else if (s.type === 'bus') {
+        s.segs = fixSegs(
+          s.segs.map((g) => ({ ...g, s: Math.round((g.s * newSub) / a), e: Math.round((g.e * newSub) / a) })),
+          n,
+        );
+      }
+    }
+    d.cycles = newCycles;
+    d.sub = newSub;
+  }
+
+  // =====================================================================
+  //  時序圖 SVG
+  // =====================================================================
+  function levels(top) {
+    const pad = Math.round(ROW_H * 0.22);
+    return { yH: top + pad, yL: top + ROW_H - pad, yM: top + ROW_H / 2 };
+  }
+
+  function defsSVG() {
+    return '<pattern id="tp-hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">' +
+      '<rect width="6" height="6" fill="#f3f5f7"/>' +
+      '<line x1="0" y1="0" x2="0" y2="6" stroke="#9aa5b1" stroke-width="1.5"/></pattern>';
+  }
+
+  // runs：[{ a, b, v }]，a、b 為像素
+  function levelSVG(runs, top, color) {
+    const { yH, yL, yM } = levels(top);
+    const Y = (v) => (v === '1' ? yH : v === '0' ? yL : yM);
+    let d = '';
+    let pen = false;
+    let xs = '';
+    for (const r of runs) {
+      if (r.v === 'x') {
+        xs += `<rect x="${r2(r.a)}" y="${yH}" width="${r2(r.b - r.a)}" height="${yL - yH}" ` +
+          `fill="url(#tp-hatch)" stroke="${color}" stroke-width="1.2"/>`;
+        pen = false;
+        continue;
+      }
+      const y = Y(r.v);
+      d += pen ? `V${y}` : `M${r2(r.a)} ${y}`;
+      d += `H${r2(r.b)}`;
+      pen = true;
+    }
+    return xs + (d ? `<path d="${d}" fill="none" stroke="${color}" stroke-width="1.6" stroke-linecap="square"/>` : '');
+  }
+
+  function bitRunsPx(v, sw) {
+    const runs = [];
+    let s = 0;
+    for (let i = 1; i <= v.length; i++) {
+      if (i === v.length || v[i] !== v[s]) {
+        runs.push({ a: s * sw, b: i * sw, v: v[s] });
+        s = i;
+      }
+    }
+    return runs;
+  }
+
+  function clockLevel(sig, t) {
+    return ((((t - sig.offset) / sig.period) % 1) + 1) % 1 < sig.duty / 100 ? '1' : '0';
+  }
+
+  // 時脈以連續時間計算（單位：格），不受細分格限制
+  function clockRuns(sig, T) {
+    const P = sig.period;
+    const D = sig.duty / 100;
+    const O = sig.offset;
+    const edges = [];
+    const k0 = Math.floor(-O / P) - 1;
+    const k1 = Math.ceil((T - O) / P) + 1;
+    for (let k = k0; k <= k1; k++) {
+      const tr = O + k * P;
+      const tf = tr + D * P;
+      if (tr > 1e-9 && tr < T - 1e-9) edges.push({ t: tr, type: 'rise' });
+      if (tf > 1e-9 && tf < T - 1e-9) edges.push({ t: tf, type: 'fall' });
+    }
+    edges.sort((a, b) => a.t - b.t);
+    const pts = [0, ...edges.map((e) => e.t), T];
+    const runs = [];
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i];
+      const b = pts[i + 1];
+      if (b - a > 1e-9) runs.push({ a, b, v: clockLevel(sig, (a + b) / 2) });
+    }
+    return { runs, edges };
+  }
+
+  function clockSVG(sig, top, cw, T) {
+    const { runs, edges } = clockRuns(sig, T);
+    let out = levelSVG(runs.map((r) => ({ a: r.a * cw, b: r.b * cw, v: r.v })), top, sig.color);
+    if (sig.arrow !== 'none') {
+      const { yM } = levels(top);
+      for (const e of edges) {
+        if (e.type !== sig.arrow) continue;
+        const x = r2(e.t * cw);
+        out += e.type === 'rise'
+          ? `<path d="M${x - 4} ${yM + 3}L${x + 4} ${yM + 3}L${x} ${yM - 4}Z" fill="${sig.color}"/>`
+          : `<path d="M${x - 4} ${yM - 3}L${x + 4} ${yM - 3}L${x} ${yM + 4}Z" fill="${sig.color}"/>`;
+      }
+    }
+    return out;
+  }
+
+  function busSVG(sig, top, sw, n) {
+    const { yH, yL, yM } = levels(top);
+    const c = sig.color;
+    let out = '';
+    for (const g of sig.segs) {
+      const xa = g.s * sw;
+      const xb = g.e * sw;
+      const w = xb - xa;
+      const d = Math.min(6, w / 3);
+      const dl = g.s === 0 ? 0 : d;
+      const dr = g.e === n ? 0 : d;
+      if (g.k === 'z') {
+        out += `<path d="M${r2(xa)} ${yM}H${r2(xb)}" fill="none" stroke="${c}" stroke-width="1.6"/>`;
+        continue;
+      }
+      const pts = [];
+      if (dl) pts.push([xa, yM], [xa + dl, yH]); else pts.push([xa, yH]);
+      if (dr) pts.push([xb - dr, yH], [xb, yM], [xb - dr, yL]); else pts.push([xb, yH], [xb, yL]);
+      if (dl) pts.push([xa + dl, yL]); else pts.push([xa, yL]);
+      const fill = g.k === 'x' ? 'fill="url(#tp-hatch)"' : `fill="${c}" fill-opacity="0.07"`;
+      out += `<polygon points="${pts.map((p) => `${r2(p[0])},${r2(p[1])}`).join(' ')}" ${fill} ` +
+        `stroke="${c}" stroke-width="1.4" stroke-linejoin="round"/>`;
+      if (g.k === 'v' && g.v) {
+        const room = w - dl - dr - 6;
+        const charW = 7.2;
+        let label = g.v;
+        if (label.length * charW > room) {
+          const fit = Math.floor(room / charW) - 1;
+          label = fit >= 1 ? `${label.slice(0, fit)}…` : '';
+        }
+        if (label) {
+          out += `<text x="${r2((xa + xb) / 2 + (dl - dr) / 2)}" y="${yM}" dy="0.35em" text-anchor="middle" ` +
+            `font-family="${MONO}" font-size="12" fill="${INK}">${esc(label)}<title>${esc(g.v)}</title></text>`;
+        }
+      }
+    }
+    return out;
+  }
+
+  function rulerSVG(cw, cycles) {
+    const step = cw >= 22 ? 1 : cw >= 10 ? 5 : 10;
+    let ticks = '';
+    let labels = '';
+    for (let c = 0; c <= cycles; c++) ticks += `M${c * cw + 0.5} ${RULER_H - 7}V${RULER_H}`;
+    for (let c = 0; c < cycles; c++) {
+      if (step === 1 || c === 0 || (c + 1) % step === 0) {
+        labels += `<text x="${r2((c + 0.5) * cw)}" y="${RULER_H - 11}" text-anchor="middle" font-size="11" ` +
+          `fill="#6b7785">${c + 1}</text>`;
+      }
+    }
+    return `<path d="${ticks}" stroke="#9aa5b1" stroke-width="1"/>${labels}`;
+  }
+
+  function waveSVG(d, sw, W, H, opt) {
+    const n = d.cycles * d.sub;
+    const cw = sw * d.sub;
+    let s = '';
+    if (opt.sel) {
+      const i = d.signals.findIndex((x) => x.id === opt.sel);
+      if (i >= 0) s += `<rect x="0" y="${i * ROW_H}" width="${W}" height="${ROW_H}" fill="#eaf2ff"/>`;
+    }
+    if (opt.showSub && d.sub > 1 && sw >= 8) {
+      let p = '';
+      for (let i = 1; i < n; i++) if (i % d.sub) p += `M${i * sw + 0.5} 0V${H}`;
+      if (p) s += `<path d="${p}" stroke="#eef1f4" stroke-width="1"/>`;
+    }
+    let grid = '';
+    for (let c = 0; c <= d.cycles; c++) grid += `M${c * cw + 0.5} 0V${H}`;
+    s += `<path d="${grid}" stroke="#cfd6dd" stroke-width="1" stroke-dasharray="3 3"/>`;
+    let rows = '';
+    for (let i = 1; i <= d.signals.length; i++) rows += `M0 ${i * ROW_H - 0.5}H${W}`;
+    if (rows) s += `<path d="${rows}" stroke="#f0f2f4" stroke-width="1"/>`;
+    if (opt.preview) {
+      const p = opt.preview;
+      s += `<rect x="${p.a * sw}" y="${p.row * ROW_H + 2}" width="${(p.b - p.a) * sw}" height="${ROW_H - 4}" rx="4" ` +
+        'fill="rgba(31,111,235,0.14)" stroke="#1f6feb" stroke-width="1"/>';
+    }
+    d.signals.forEach((sig, i) => {
+      const top = i * ROW_H;
+      if (sig.type === 'clock') s += clockSVG(sig, top, cw, d.cycles);
+      else if (sig.type === 'bit') s += levelSVG(bitRunsPx(sig.v, sw), top, sig.color);
+      else if (sig.type === 'bus') s += busSVG(sig, top, sw, n);
+    });
+    return s;
+  }
+
+  // 單張時序圖的完整 SVG（含標題、尺規、訊號名稱），匯出與筆記卡片共用
+  function buildExport(d, sw, scale = 1) {
+    const W = d.cycles * d.sub * sw + 1;
+    const rows = d.signals.length;
+    const H = Math.max(rows, 1) * ROW_H;
+    const pad = CARD_PAD;
+    const titleH = d.title ? CARD_TITLE_H : 0;
+    const w = pad * 2 + NAME_W + W;
+    const h = pad * 2 + titleH + RULER_H + H;
+    const top = pad + titleH;
+    let nm = '';
+    d.signals.forEach((s, i) => {
+      nm += `<text x="${pad + NAME_W - 12}" y="${top + RULER_H + i * ROW_H + ROW_H / 2}" dy="0.35em" ` +
+        `text-anchor="end" font-size="13" font-weight="600" fill="${INK}">${esc(s.name)}</text>`;
+    });
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${r2(w * scale)}" height="${r2(h * scale)}" ` +
+      `viewBox="0 0 ${w} ${h}" font-family="${FONT}">` +
+      `<defs>${defsSVG()}</defs><rect width="${w}" height="${h}" fill="#ffffff"/>` +
+      (d.title ? `<text x="${pad}" y="${pad + 18}" font-size="16" font-weight="700" fill="${INK}">${esc(d.title)}</text>` : '') +
+      `<g transform="translate(${pad + NAME_W},${top})">${rulerSVG(sw * d.sub, d.cycles)}` +
+      `<path d="M0 ${RULER_H - 0.5}H${W}" stroke="#d8dee4" stroke-width="1"/></g>` +
+      nm +
+      `<g transform="translate(${pad + NAME_W},${top + RULER_H})">${waveSVG(d, sw, W, H, { showSub: ui.showSub })}</g>` +
+      '</svg>';
+    return { svg, w, h };
+  }
+
+  // 轉成 WaveDrom 文字：一個字元 = 一個細分格。貼給 Claude 比截圖精準
+  function waveDromText(d) {
+    const n = d.cycles * d.sub;
+    const sigs = d.signals.map((s) => {
+      let w = '';
+      if (s.type === 'bit') {
+        for (let i = 0; i < n; i++) w += i && s.v[i] === s.v[i - 1] ? '.' : s.v[i];
+        return { name: s.name, wave: w };
+      }
+      if (s.type === 'bus') {
+        const data = [];
+        for (const g of s.segs) {
+          w += (g.k === 'v' ? '=' : g.k) + '.'.repeat(g.e - g.s - 1);
+          if (g.k === 'v') data.push(g.v);
+        }
+        return data.length ? { name: s.name, wave: w, data } : { name: s.name, wave: w };
+      }
+      const lv = [];
+      for (let i = 0; i < n; i++) lv.push(clockLevel(s, (i + 0.5) / d.sub));
+      for (let i = 0; i < n; i++) {
+        if (i && lv[i] === lv[i - 1]) { w += '.'; continue; }
+        let ch = lv[i] === '1' ? 'h' : 'l';
+        if (i && ((s.arrow === 'rise' && lv[i] === '1') || (s.arrow === 'fall' && lv[i] === '0'))) ch = ch.toUpperCase();
+        w += ch;
+      }
+      return { name: s.name, wave: w };
+    });
+    let out = '{ "signal": [\n' + sigs.map((o) => `  ${JSON.stringify(o)}`).join(',\n') + '\n]';
+    if (d.title) out += `,\n  "head": ${JSON.stringify({ text: d.title })}`;
+    out += `,\n  "foot": ${JSON.stringify({ text: `每個字元 = 1/${d.sub} 格，共 ${d.cycles} 格` })}\n}`;
+    return out;
+  }
+
+  // =====================================================================
+  //  介面狀態
+  // =====================================================================
+  const ui = {
+    // 編輯器
+    slotW: DEFAULT_SW,
+    tool: 'toggle',
+    showSub: true,
+    sel: null,
+    preview: null,
+    // 筆記
+    mode: 'draw',          // 'draw' 畫圖（筆盒出現）｜'select' 選取、移動｜'arrow' 畫箭頭
+    skTool: 'pen',         // 'pen' 筆｜'mono' 單線筆｜'hl' 螢光筆｜'eraser' 橡皮擦｜'lasso' 套索
+    arrowHd: 'end',        // 新箭頭的樣式：'end'｜'both'｜'none'
+    arrowRt: 'line',       // 'line' 直線（可拉彎）｜'elbow' 直角
+    pen: { c: '#1d2b3a', s: 2 },   // 每支筆各自記得顏色與粗細（s 是 SK_SIZES 的索引）
+    mono: { c: '#1d2b3a', s: 2 },
+    hl: { c: '#f5c400', s: 2 },
+    eraser: { m: 'pixel', s: 2 },  // m：'pixel' 像素橡皮擦（擦掉碰到的部分）｜'object' 物件橡皮擦（整條刪除）
+    penOnly: false,
+    penSeen: false,
+    grid: true,
+    view: { x: 0, y: 0, k: 1 },
+  };
+  let firstRun = false;
+
+  // 目前實際作用的工具：畫圖模式時是筆盒選的那支筆，其他就是模式本身
+  const tool = () => (ui.mode === 'draw' ? ui.skTool : ui.mode);
+
+  function loadUI() {
+    try {
+      const raw = localStorage.getItem(UI_KEY);
+      firstRun = !raw;
+      const o = JSON.parse(raw || '{}');
+      if (['toggle', ...BIT_VALUES].includes(o.tool)) ui.tool = o.tool;
+      if (typeof o.showSub === 'boolean') ui.showSub = o.showSub;
+      if (typeof o.penOnly === 'boolean') ui.penOnly = o.penOnly;
+      if (typeof o.penSeen === 'boolean') ui.penSeen = o.penSeen;
+      if (['draw', 'select', 'arrow'].includes(o.mode)) ui.mode = o.mode;
+      else if (o.markup === false || o.skTool === 'select') ui.mode = 'select';   // 舊版的設定
+      if (['end', 'both', 'none'].includes(o.arrowHd)) ui.arrowHd = o.arrowHd;
+      if (['line', 'elbow'].includes(o.arrowRt)) ui.arrowRt = o.arrowRt;
+      if (typeof o.grid === 'boolean') ui.grid = o.grid;
+      if (['pen', 'mono', 'hl', 'eraser', 'lasso'].includes(o.skTool)) ui.skTool = o.skTool;
+      // 0.6 以前粗細只有三種（索引 0～2），對應到現在五種的 1～3，畫出來一樣粗
+      const oldSize = (v) => ([0, 1, 2].includes(v) ? v + 1 : null);
+      const size = (v) => (o.sv === 2 ? ([0, 1, 2, 3, 4].includes(v) ? v : null) : oldSize(v));
+      for (const t of ['pen', 'mono', 'hl']) {
+        if (o[t] && HEX.test(o[t].c)) ui[t].c = o[t].c;
+        if (o[t] && size(o[t].s) !== null) ui[t].s = size(o[t].s);
+      }
+      if (o.eraser && ['pixel', 'object'].includes(o.eraser.m)) ui.eraser.m = o.eraser.m;
+      if (o.eraser && [0, 1, 2, 3, 4].includes(o.eraser.s)) ui.eraser.s = o.eraser.s;
+      if (HEX.test(o.skColor)) ui.pen.c = o.skColor;          // 舊版只有一組顏色與粗細
+      if (oldSize(o.skSize) !== null) ui.pen.s = oldSize(o.skSize);
+      if (o.view && [o.view.x, o.view.y, o.view.k].every(Number.isFinite)) {
+        ui.view = { x: o.view.x, y: o.view.y, k: clamp(o.view.k, SK_MIN_K, SK_MAX_K) };
+      }
+    } catch { /* 用預設值 */ }
+  }
+
+  let uiSaveTimer = 0;
+  function saveUI() {
+    clearTimeout(uiSaveTimer);
+    try {
+      localStorage.setItem(UI_KEY, JSON.stringify({
+        tool: ui.tool,
+        showSub: ui.showSub,
+        mode: ui.mode,
+        skTool: ui.skTool,
+        arrowHd: ui.arrowHd,
+        arrowRt: ui.arrowRt,
+        sv: 2,
+        pen: ui.pen,
+        mono: ui.mono,
+        hl: ui.hl,
+        eraser: ui.eraser,
+        penOnly: ui.penOnly,
+        penSeen: ui.penSeen,
+        grid: ui.grid,
+        view: ui.view,
+      }));
+    } catch { /* 略過 */ }
+  }
+  function saveUISoon() {
+    clearTimeout(uiSaveTimer);
+    uiSaveTimer = setTimeout(saveUI, 500);
+  }
+
+  // ---------- 提示列 ----------
+  let flashMsg = '';
+  let flashTimer = 0;
+  let storageFull = false;
+
+  function flash(msg, ms = 5000) {
+    flashMsg = msg;
+    clearTimeout(flashTimer);
+    flashTimer = setTimeout(() => {
+      flashMsg = '';
+      updateHint();
+    }, ms);
+    updateHint();
+  }
+
+  // 第一次開啟時的操作說明（之後切換畫筆時也會短暫顯示對應的說明）
+  function notebookHint() {
+    if (tool() === 'select') {
+      return '選取：拖曳可以移動，拖四角縮放；點方塊、箭頭或圖片會出現按鈕列，再點一下方塊或箭頭可以改文字。' +
+        '拖箭頭中間的藍點可以拉彎。點時序圖開啟編輯，拖曳空白處捲動；點上方的筆圖示回到畫圖。';
+    }
+    if (tool() === 'lasso') {
+      return '套索：圈住手寫就會選起來（方塊、時序圖、圖片要整個圈進去）。拖曳框內移動；上方按鈕可以拷貝成圖片、' +
+        '複製、刪除；點筆盒的顏色改手寫顏色。點框外重新圈選。';
+    }
+    if (tool() === 'arrow') {
+      return '箭頭：從方框的邊、元件的接腳或狀態圓圈拖到另一個，就會黏在上面；拖回同一個狀態圓圈是自迴圈。' +
+        '點一下方塊或箭頭可以加文字（轉移條件）。再按一次右下角的連線圖示結束。';
+    }
+    const draw = !TOUCH
+      ? '滑鼠拖曳畫圖，滾輪捲動，Ctrl＋滾輪縮放'
+      : ui.penOnly
+        ? 'Pencil 畫圖；手指捲動、捏合縮放'
+        : '單指或 Pencil 畫圖；兩指捲動、捏合縮放';
+    return `${draw}。再點一下選中的筆可以換粗細，橡皮擦可以選像素或物件。要改時序圖，點它左上角的「編輯」；` +
+      '右下角的連線圖示可以畫會黏住的箭頭。';
+  }
+
+  function editorHint() {
+    const sig = ui.tool === 'toggle'
+      ? 'SIG：點一下在 0／1 間切換，拖曳可連續畫'
+      : `SIG：點或拖曳，把格子設成 ${ui.tool.toUpperCase()}`;
+    const nav = TOUCH ? '兩指拖曳捲動、捏合縮放' : 'Ctrl＋滾輪縮放';
+    return `${sig}　·　BUS：拖曳選範圍後輸入值，點一段可修改　·　CLK：點波形改週期　·　` +
+      `點左側名稱可改名、排序、刪除　·　${nav}　·　按「完成」回到筆記`;
+  }
+
+  function updateHint() {
+    const warn = storageFull
+      ? '⚠ 瀏覽器的儲存空間不夠（圖片太大或太多），最近的修改沒存到；請用分享圖示的「儲存筆記檔」備份，或刪掉用不到的圖片。'
+      : '';
+    const msg = flashMsg || warn;
+    // 筆記：浮動提示，沒有訊息就隱藏
+    hintEl.textContent = msg;
+    hintEl.classList.toggle('show', !!msg);
+    hintEl.classList.toggle('warn', !flashMsg && !!warn);
+    // 編輯器：底部說明列
+    edHintEl.classList.toggle('warn', !!msg);
+    edHintEl.textContent = msg || editorHint();
+  }
+
+  // =====================================================================
+  //  對話框
+  // =====================================================================
+  let dlgOnClose = null;
+
+  function openDialog({ title, html, actions, init, focus, onClose }) {
+    dlgTitle.textContent = title;
+    dlgBody.innerHTML = html;
+    dlgActions.innerHTML = '';
+    for (const a of actions) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = a.label;
+      if (a.cls) b.className = a.cls;
+      if (a.primary) b.dataset.primary = '1';
+      b.addEventListener('click', () => {
+        if (a.run && a.run(dlgBody) === false) return;
+        closeDialog();
+      });
+      dlgActions.append(b);
+    }
+    dlgOnClose = onClose || null;
+    if (init) init(dlgBody);
+    if (typeof dlg.showModal === 'function') dlg.showModal();
+    else dlg.setAttribute('open', '');
+    if (focus) {
+      const el = dlgBody.querySelector(focus);
+      if (el) { el.focus(); if (el.select) el.select(); }
+    }
+  }
+
+  // 關閉時立刻收尾。瀏覽器的 close 事件是非同步送出的，
+  // 若接著又開了下一個對話框，晚到的 close 事件不能去觸發新對話框的收尾
+  function finishDialog() {
+    const f = dlgOnClose;
+    dlgOnClose = null;
+    if (f) f();
+  }
+
+  function closeDialog() {
+    if (dlg.open) dlg.close();
+    finishDialog();
+  }
+
+  dlg.addEventListener('cancel', finishDialog);   // Esc
+  dlg.addEventListener('close', () => {
+    if (!dlg.open) finishDialog();
+  });
+
+  dlgBody.addEventListener('keydown', (e) => {
+    // 中文輸入法選字時的 Enter 不算；文字框用 Shift＋Enter 換行
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Enter' && (e.target.matches('input') || (e.target.matches('textarea.short') && !e.shiftKey))) {
+      e.preventDefault();
+      dlgActions.querySelector('[data-primary]')?.click();
+    }
+  });
+
+  // =====================================================================
+  //  存檔與匯出的共用部分
+  // =====================================================================
+  const safeName = (s, dflt) => (s || dflt).replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 60) || dflt;
+
+  // iPad 上先試分享選單（可選「儲存到檔案」），其他平台直接下載
+  async function saveBlob(blob, name) {
+    if (IOS && navigator.canShare) {
+      const file = new File([blob], name, { type: blob.type });
+      if (navigator.canShare({ files: [file] })) {
+        try {
+          await navigator.share({ files: [file] });
+          return;
+        } catch (err) {
+          if (err && err.name === 'AbortError') return;
+          if (blob.type.startsWith('image/')) {
+            showImageDialog(blob);
+            return;
+          }
+        }
+      }
+    }
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    document.body.append(a);
+    a.click();
+    setTimeout(() => {
+      URL.revokeObjectURL(a.href);
+      a.remove();
+    }, 4000);
+  }
+
+  // 分享選單叫不出來時的備案：顯示圖片，讓使用者長按拷貝或儲存
+  function showImageDialog(blob) {
+    const url = URL.createObjectURL(blob);
+    openDialog({
+      title: '圖片',
+      html: '<div class="muted small">長按圖片可以拷貝或儲存。</div>' +
+        `<img src="${url}" alt="匯出的圖片" style="max-width:100%;border:1px solid #d8dee4;-webkit-touch-callout:default;-webkit-user-select:auto;user-select:auto">`,
+      actions: [{ label: '關閉', primary: true, cls: 'primary' }],
+      onClose: () => URL.revokeObjectURL(url),
+    });
+  }
+
+  function loadImage(src) {
+    return new Promise((res, rej) => {
+      const img = new Image();
+      img.onload = () => res(img);
+      img.onerror = () => rej(new Error('圖片產生失敗'));
+      img.src = src;
+    });
+  }
+
+  const svgURL = (svg) => `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  const IMG_SRC = /^data:image\/(png|jpeg|gif|webp|svg\+xml)[;,]/;
+
+  function canvasToBlob(c) {
+    return new Promise((res, rej) => c.toBlob((b) => (b ? res(b) : rej(new Error('PNG 產生失敗'))), 'image/png'));
+  }
+
+  const guarded = (fn) => async () => {
+    try {
+      await fn();
+    } catch (err) {
+      alert(`發生錯誤：${err && err.message ? err.message : err}`);
+    }
+  };
+
+  // =====================================================================
+  //  時序圖編輯器
+  // =====================================================================
+  let doc = null;            // 正在編輯的時序圖（複本）
+  let editItemId = null;
+  let editSnap = null;       // 開啟編輯器前的筆記狀態，用來整段復原
+  let editStart = '';
+  let history = [];
+  let future = [];
+  let stroke = null;
+  let gesture = null;
+  const pointers = new Map();
+
+  const isEditing = () => editItemId !== null;
+  const slots = () => doc.cycles * doc.sub;
+  const SW = () => Math.max(MIN_SW, Math.round(ui.slotW));
+  const findSig = (id) => doc.signals.find((s) => s.id === id);
+  const snapshot = () => JSON.stringify(doc);
+
+  function pushHistory(snap) {
+    history.push(snap);
+    if (history.length > MAX_HISTORY) history.shift();
+    future = [];
+  }
+
+  function commit(fn) {
+    const snap = snapshot();
+    fn();
+    if (snapshot() !== snap) {
+      pushHistory(snap);
+      syncEditor();
+    }
+    render();
+  }
+
+  function afterRestore() {
+    if (!doc.signals.some((s) => s.id === ui.sel)) ui.sel = null;
+    syncEditor();
+    render();
+  }
+
+  function undo() {
+    if (!history.length) return;
+    future.push(snapshot());
+    doc = JSON.parse(history.pop());
+    afterRestore();
+  }
+
+  function redo() {
+    if (!future.length) return;
+    history.push(snapshot());
+    doc = JSON.parse(future.pop());
+    afterRestore();
+  }
+
+  // 把編輯中的時序圖寫回筆記（不進筆記的復原紀錄；關閉編輯器時整段算一步）
+  function syncEditor() {
+    if (!isEditing()) return;
+    doc.slotW = SW();
+    const i = nb.items.findIndex((x) => x.id === editItemId);
+    if (i < 0) return;
+    const json = JSON.stringify(doc);
+    if (JSON.stringify(nb.items[i].doc) === json) return;
+    const items = nb.items.slice();
+    items[i] = { ...nb.items[i], doc: JSON.parse(json) };
+    nb.items = items;
+    baseDirty = true;
+    nbSaveSoon();
+  }
+
+  function openEditor(id) {
+    const item = nb.items.find((x) => x.id === id);
+    if (!item) return;
+    act = null;
+    pan = null;
+    tapCand = null;
+    badgeDown = null;
+    selId = null;
+    flashMsg = '';            // 筆記的提示不要帶進編輯器
+    clearTimeout(flashTimer);
+    editItemId = id;
+    editSnap = { strokes: nb.strokes, items: nb.items };
+    doc = deepCopy(item.doc);
+    editStart = JSON.stringify(doc);
+    ui.slotW = doc.slotW;
+    ui.sel = null;
+    ui.preview = null;
+    history = [];
+    future = [];
+    stroke = null;
+    gesture = null;
+    pointers.clear();
+    document.body.classList.add('editing');
+    render();
+    board.scrollLeft = 0;
+    board.scrollTop = 0;
+  }
+
+  function closeEditor() {
+    if (!isEditing()) return;
+    syncEditor();
+    const item = nb.items.find((x) => x.id === editItemId);
+    if (item && JSON.stringify(item.doc) !== editStart) pushNbHistory(editSnap);
+    editItemId = null;
+    editSnap = null;
+    document.body.classList.remove('editing');
+    baseDirty = true;
+    scheduleDraw();
+    renderRail();
+    updateHint();
+  }
+
+  function deleteEditingItem() {
+    if (!confirm('刪除這張時序圖？回到筆記後可以按 ↶ 復原。')) return;
+    const id = editItemId;
+    pushNbHistory(editSnap);
+    editItemId = null;
+    editSnap = null;
+    document.body.classList.remove('editing');
+    nb.items = nb.items.filter((x) => x.id !== id);
+    nbChanged();
+  }
+
+  function currentPreview() {
+    let p = null;
+    if (ui.preview) p = ui.preview;
+    else if (stroke && stroke.kind === 'bus') {
+      p = { id: stroke.id, a: Math.min(stroke.a, stroke.b), b: Math.max(stroke.a, stroke.b) + 1 };
+    }
+    if (!p) return null;
+    const row = doc.signals.findIndex((s) => s.id === p.id);
+    return row >= 0 ? { row, a: p.a, b: p.b } : null;
+  }
+
+  function render() {
+    if (!doc) return;
+    const sw = SW();
+    const W = slots() * sw + 1;
+    const rows = doc.signals.length;
+    const H = Math.max(rows, 1) * ROW_H;
+
+    ruler.setAttribute('width', W);
+    ruler.setAttribute('height', RULER_H);
+    ruler.setAttribute('viewBox', `0 0 ${W} ${RULER_H}`);
+    ruler.innerHTML = rulerSVG(sw * doc.sub, doc.cycles);
+
+    let inner = `<defs>${defsSVG()}</defs>` +
+      waveSVG(doc, sw, W, H, { sel: ui.sel, showSub: ui.showSub, preview: currentPreview() });
+    if (!rows) {
+      inner += `<text x="12" y="${ROW_H / 2}" dy="0.35em" font-size="13" fill="#6b7785">` +
+        '點上方「＋CLK／＋SIG／＋BUS」新增訊號</text>';
+    }
+    wave.setAttribute('width', W);
+    wave.setAttribute('height', H);
+    wave.setAttribute('viewBox', `0 0 ${W} ${H}`);
+    wave.innerHTML = inner;
+
+    names.innerHTML = rows
+      ? doc.signals.map((s) => `<div class="name-row${s.id === ui.sel ? ' sel' : ''}" data-id="${esc(s.id)}">` +
+        `<span class="dot" style="background:${s.color}"></span>` +
+        `<span class="nm">${esc(s.name || '（未命名）')}</span>` +
+        `<span class="ty">${TYPE_LABEL[s.type]}</span></div>`).join('')
+      : '<div class="name-row"></div>';
+
+    $('#docTitle').textContent = doc.title || '未命名時序圖';
+    $('#undoBtn').disabled = !history.length;
+    $('#redoBtn').disabled = !future.length;
+    document.querySelectorAll('#tools [data-tool]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.tool === ui.tool);
+    });
+    updateHint();
+  }
+
+  // ---------- 編輯動作 ----------
+  function setBusRange(id, s, e, k, v) {
+    const sig = findSig(id);
+    if (!sig) return;
+    const out = [];
+    for (const g of sig.segs) {
+      if (g.e <= s || g.s >= e) { out.push(g); continue; }
+      if (g.s < s) out.push({ ...g, e: s });
+      if (g.e > e) out.push({ ...g, s: e });
+    }
+    out.push({ s, e, k, v });
+    out.sort((a, b) => a.s - b.s);
+    sig.segs = out;
+  }
+
+  function mergeSeg(id, s) {
+    const sig = findSig(id);
+    if (!sig) return;
+    const i = sig.segs.findIndex((g) => g.s === s);
+    if (i < 0) return;
+    if (i > 0) {
+      sig.segs[i - 1].e = sig.segs[i].e;
+      sig.segs.splice(i, 1);
+    } else if (sig.segs.length > 1) {
+      sig.segs[1].s = 0;
+      sig.segs.splice(0, 1);
+    }
+  }
+
+  function addSignal(type) {
+    commit(() => {
+      const n = slots();
+      const count = doc.signals.filter((s) => s.type === type).length + 1;
+      let sig;
+      if (type === 'clock') {
+        sig = { id: uid(), type, name: count > 1 ? `CLK${count}` : 'CLK', color: '#1f6feb',
+          period: 1, duty: 50, offset: 0, arrow: 'rise' };
+      } else if (type === 'bit') {
+        sig = { id: uid(), type, name: `SIG${count}`, color: INK, v: Array(n).fill('0') };
+      } else {
+        sig = { id: uid(), type, name: `BUS${count}`, color: '#1a7f37', segs: [{ s: 0, e: n, k: 'v', v: '' }] };
+      }
+      const i = doc.signals.findIndex((s) => s.id === ui.sel);
+      doc.signals.splice(i >= 0 ? i + 1 : doc.signals.length, 0, sig);
+      ui.sel = sig.id;
+    });
+    requestAnimationFrame(() => names.querySelector('.sel')?.scrollIntoView({ block: 'nearest' }));
+  }
+
+  function removeSig(id) {
+    const i = doc.signals.findIndex((s) => s.id === id);
+    if (i >= 0) doc.signals.splice(i, 1);
+    if (ui.sel === id) ui.sel = null;
+  }
+
+  function setTool(t) {
+    ui.tool = t;
+    saveUI();
+    render();
+  }
+
+  // ---------- 編輯器對話框 ----------
+  const fmtT = (slot) => String(r2(slot / doc.sub));
+
+  function openBusDialog(sig, s, e, seg) {
+    const id = sig.id;
+    ui.preview = { id, a: s, b: e };
+    render();
+    const cur = seg ? (seg.k === 'v' ? seg.v : seg.k.toUpperCase()) : '';
+    const segIndex = seg ? sig.segs.indexOf(seg) : -1;
+    const mergeBtn = seg && sig.segs.length > 1
+      ? `<button type="button" data-act="merge">${segIndex > 0 ? '併入前一段' : '併入後一段'}</button>`
+      : '';
+    openDialog({
+      title: `${sig.name || 'BUS'}：${seg ? '修改這一段' : '設定範圍'}`,
+      html: `<div class="muted">時間 ${fmtT(s)} – ${fmtT(e)}（長度 ${fmtT(e - s)} 格）</div>
+        <div class="field"><label for="busVal">值</label>
+          <input id="busVal" class="mono" type="text" value="${esc(cur)}" placeholder="例如 0xA5、ADDR、D0"
+            autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></div>
+        <div class="btn-row">
+          <button type="button" data-k="z">Z 高阻抗</button>
+          <button type="button" data-k="x">X 未知</button>${mergeBtn}
+        </div>
+        <div class="muted small">只輸入一個 Z 或 X，也會當成高阻抗或未知。</div>`,
+      init: (root) => {
+        root.querySelectorAll('[data-k]').forEach((b) => b.addEventListener('click', () => {
+          commit(() => setBusRange(id, s, e, b.dataset.k, ''));
+          closeDialog();
+        }));
+        root.querySelector('[data-act="merge"]')?.addEventListener('click', () => {
+          commit(() => mergeSeg(id, s));
+          closeDialog();
+        });
+      },
+      focus: '#busVal',
+      actions: [
+        { label: '取消' },
+        {
+          label: '確定',
+          primary: true,
+          cls: 'primary',
+          run: (root) => {
+            const raw = root.querySelector('#busVal').value.trim();
+            const up = raw.toUpperCase();
+            const k = up === 'Z' ? 'z' : up === 'X' ? 'x' : 'v';
+            commit(() => setBusRange(id, s, e, k, k === 'v' ? raw : ''));
+          },
+        },
+      ],
+      onClose: () => {
+        ui.preview = null;
+        render();
+      },
+    });
+  }
+
+  function applyFields(root, s, color) {
+    s.name = root.querySelector('#sgName').value.trim();
+    s.color = color;
+    if (s.type === 'clock') {
+      s.period = num(root.querySelector('#ckP').value, 0.1, 1000, s.period);
+      s.duty = num(root.querySelector('#ckD').value, 1, 99, s.duty);
+      s.offset = num(root.querySelector('#ckO').value, -1000, 1000, s.offset);
+      s.arrow = root.querySelector('#ckA').value;
+    }
+  }
+
+  function openSignalDialog(sig) {
+    const id = sig.id;
+    let color = sig.color;
+    const swatches = COLORS.map((c) => `<button type="button" class="sw${c === sig.color ? ' on' : ''}" ` +
+      `data-color="${c}" style="background:${c}" aria-label="顏色 ${c}"></button>`).join('');
+    let typeHtml = '';
+    if (sig.type === 'clock') {
+      typeHtml = `
+        <div class="field"><label for="ckP">週期</label><div class="unit">
+          <input id="ckP" type="number" inputmode="decimal" min="0.1" step="0.5" value="${sig.period}"><span>格</span></div></div>
+        <div class="field"><label for="ckD">High 比例</label><div class="unit">
+          <input id="ckD" type="number" inputmode="decimal" min="1" max="99" step="5" value="${sig.duty}"><span>%</span></div></div>
+        <div class="field"><label for="ckO">起始偏移</label><div class="unit">
+          <input id="ckO" type="number" inputmode="decimal" step="0.25" value="${sig.offset}"><span>格</span></div></div>
+        <div class="field"><label for="ckA">邊緣箭頭</label>
+          <select id="ckA"><option value="rise">上升緣</option><option value="fall">下降緣</option><option value="none">不畫</option></select></div>`;
+    } else if (sig.type === 'bit') {
+      typeHtml = '<div class="field"><label>整條設為</label><div class="btn-row">' +
+        BIT_VALUES.map((v) => `<button type="button" data-fill="${v}">${v.toUpperCase()}</button>`).join('') +
+        '<button type="button" data-act="invert">反相</button></div></div>';
+    } else {
+      typeHtml = '<div class="field"><label>整條設為</label><div class="btn-row">' +
+        '<button type="button" data-busfill="v">空白</button><button type="button" data-busfill="z">Z</button>' +
+        '<button type="button" data-busfill="x">X</button></div></div>';
+    }
+    openDialog({
+      title: `${TYPE_LABEL[sig.type]} 訊號`,
+      html: `<div class="field"><label for="sgName">名稱</label>
+          <input id="sgName" type="text" value="${esc(sig.name)}" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></div>
+        <div class="field"><label>顏色</label><div class="swatches">${swatches}</div></div>
+        ${typeHtml}
+        <div class="field"><label>排列</label><div class="btn-row">
+          <button type="button" data-act="up">↑ 上移</button>
+          <button type="button" data-act="down">↓ 下移</button>
+          <button type="button" data-act="dup">複製</button>
+          <button type="button" data-act="del" class="danger">刪除</button></div></div>`,
+      init: (root) => {
+        if (sig.type === 'clock') root.querySelector('#ckA').value = sig.arrow;
+        root.querySelectorAll('[data-color]').forEach((b) => b.addEventListener('click', () => {
+          color = b.dataset.color;
+          root.querySelectorAll('[data-color]').forEach((x) => x.classList.toggle('on', x === b));
+        }));
+        // 這些按鈕會先套用欄位，再做動作，然後關閉
+        const act2 = (sel, fn) => root.querySelectorAll(sel).forEach((b) => b.addEventListener('click', () => {
+          commit(() => {
+            const s = findSig(id);
+            if (!s) return;
+            applyFields(root, s, color);
+            fn(s, b);
+          });
+          closeDialog();
+        }));
+        act2('[data-act="up"]', (s) => {
+          const i = doc.signals.indexOf(s);
+          if (i > 0) [doc.signals[i - 1], doc.signals[i]] = [doc.signals[i], doc.signals[i - 1]];
+        });
+        act2('[data-act="down"]', (s) => {
+          const i = doc.signals.indexOf(s);
+          if (i < doc.signals.length - 1) [doc.signals[i + 1], doc.signals[i]] = [doc.signals[i], doc.signals[i + 1]];
+        });
+        act2('[data-act="dup"]', (s) => {
+          const copy = deepCopy(s);
+          copy.id = uid();
+          copy.name = `${s.name}_2`;
+          doc.signals.splice(doc.signals.indexOf(s) + 1, 0, copy);
+          ui.sel = copy.id;
+        });
+        act2('[data-act="del"]', (s) => removeSig(s.id));
+        act2('[data-fill]', (s, b) => s.v.fill(b.dataset.fill));
+        act2('[data-act="invert"]', (s) => {
+          s.v = s.v.map((v) => (v === '1' ? '0' : v === '0' ? '1' : v));
+        });
+        act2('[data-busfill]', (s, b) => {
+          s.segs = [{ s: 0, e: slots(), k: b.dataset.busfill, v: '' }];
+        });
+      },
+      actions: [
+        { label: '取消' },
+        {
+          label: '套用',
+          primary: true,
+          cls: 'primary',
+          run: (root) => commit(() => {
+            const s = findSig(id);
+            if (s) applyFields(root, s, color);
+          }),
+        },
+      ],
+    });
+  }
+
+  function openSettings() {
+    openDialog({
+      title: '時序圖設定',
+      html: `<div class="field"><label for="stTitle">標題</label>
+          <input id="stTitle" type="text" value="${esc(doc.title)}" autocomplete="off"></div>
+        <div class="field"><label for="stCycles">時間格數</label>
+          <input id="stCycles" type="number" inputmode="numeric" min="1" max="512" step="1" value="${doc.cycles}"></div>
+        <div class="field"><label for="stSub">每格細分</label>
+          <select id="stSub"><option value="1">1（整格）</option><option value="2">2（半格）</option><option value="4">4（1/4 格）</option></select></div>
+        <div class="field"><label for="stShowSub">細分格線</label>
+          <label class="check"><input id="stShowSub" type="checkbox"${ui.showSub ? ' checked' : ''}> 顯示</label></div>
+        <div class="muted small">SIG 與 BUS 的轉態對齊細分格；CLK 的週期以「格」為單位，不受細分影響。<br>
+          編輯器的縮放也決定這張時序圖放在筆記上的大小。</div>`,
+      init: (root) => { root.querySelector('#stSub').value = String(doc.sub); },
+      actions: [
+        { label: '取消' },
+        {
+          label: '套用',
+          primary: true,
+          cls: 'primary',
+          run: (root) => {
+            const title = root.querySelector('#stTitle').value.trim();
+            const cycles = int(root.querySelector('#stCycles').value, 1, 512, doc.cycles);
+            const sub = Number(root.querySelector('#stSub').value) || doc.sub;
+            const showSub = root.querySelector('#stShowSub').checked;
+            if (showSub !== ui.showSub) {
+              ui.showSub = showSub;
+              // 細分格線也畫在筆記的卡片上，全部重畫
+              itemImgs = new WeakMap();
+              baseDirty = true;
+            }
+            // 換細分數時維持每一格（cycle）在畫面上的寬度
+            if (sub !== doc.sub) ui.slotW = clamp((ui.slotW * doc.sub) / sub, MIN_SW, MAX_SW);
+            saveUI();
+            commit(() => {
+              doc.title = title;
+              if (cycles !== doc.cycles || sub !== doc.sub) resampleDoc(doc, cycles, sub);
+            });
+          },
+        },
+      ],
+    });
+  }
+
+  // ---------- 波形區的指標事件 ----------
+  function hit(e) {
+    const r = wave.getBoundingClientRect();
+    return {
+      slot: clamp(Math.floor((e.clientX - r.left) / SW()), 0, slots() - 1),
+      row: Math.floor((e.clientY - r.top) / ROW_H),
+    };
+  }
+
+  function paint(sig, a, b) {
+    const lo = Math.min(a, b);
+    const hi = Math.max(a, b);
+    for (let i = lo; i <= hi; i++) {
+      if (sig.v[i] !== stroke.val) {
+        sig.v[i] = stroke.val;
+        stroke.changed = true;
+      }
+    }
+  }
+
+  function beginStroke(e) {
+    const h = hit(e);
+    const sig = doc.signals[h.row];
+    if (!sig) {
+      if (ui.sel) { ui.sel = null; render(); }
+      return;
+    }
+    ui.sel = sig.id;
+    if (sig.type === 'bit') {
+      const val = ui.tool === 'toggle' ? (sig.v[h.slot] === '1' ? '0' : '1') : ui.tool;
+      stroke = { kind: 'bit', id: sig.id, last: h.slot, val, snap: snapshot(), changed: false };
+      paint(sig, h.slot, h.slot);
+    } else if (sig.type === 'bus') {
+      stroke = { kind: 'bus', id: sig.id, a: h.slot, b: h.slot, moved: false };
+    } else {
+      stroke = { kind: 'clock', id: sig.id };
+    }
+    render();
+  }
+
+  function moveStroke(e) {
+    const sig = findSig(stroke.id);
+    if (!sig) return;
+    const h = hit(e);
+    if (stroke.kind === 'bit' && h.slot !== stroke.last) {
+      paint(sig, stroke.last, h.slot);
+      stroke.last = h.slot;
+      render();
+    } else if (stroke.kind === 'bus' && h.slot !== stroke.b) {
+      stroke.b = h.slot;
+      stroke.moved = true;
+      render();
+    }
+  }
+
+  function endStroke(cancelled) {
+    const s = stroke;
+    stroke = null;
+    if (s.kind === 'bit') {
+      if (s.changed) {
+        pushHistory(s.snap);
+        syncEditor();
+      }
+      render();
+      return;
+    }
+    render();
+    const sig = findSig(s.id);
+    if (cancelled || !sig) return;
+    if (s.kind === 'bus') {
+      if (s.moved) {
+        openBusDialog(sig, Math.min(s.a, s.b), Math.max(s.a, s.b) + 1, null);
+      } else {
+        const g = sig.segs.find((x) => s.a >= x.s && s.a < x.e);
+        if (g) openBusDialog(sig, g.s, g.e, g);
+      }
+    } else if (s.kind === 'clock') {
+      openSignalDialog(sig);
+    }
+  }
+
+  // 第二根手指放下時，取消第一指剛開始的筆畫
+  function cancelStroke() {
+    if (!stroke) return;
+    if (stroke.kind === 'bit' && stroke.changed) doc = JSON.parse(stroke.snap);
+    stroke = null;
+    render();
+  }
+
+  function pinchInfo() {
+    const [p, q] = [...pointers.values()];
+    return {
+      mid: { x: (p.x + q.x) / 2, y: (p.y + q.y) / 2 },
+      dist: Math.max(1, Math.hypot(p.x - q.x, p.y - q.y)),
+    };
+  }
+
+  // 讓某個細分格位置停在 clientX 底下
+  function keepAnchor(anchor, clientX) {
+    const br = board.getBoundingClientRect();
+    board.scrollLeft = anchor * SW() - (clientX - br.left - NAME_W);
+  }
+
+  function startGesture() {
+    const { mid, dist } = pinchInfo();
+    const wr = wave.getBoundingClientRect();
+    gesture = { mid, dist, slotW: ui.slotW, top: board.scrollTop, anchor: (mid.x - wr.left) / SW() };
+  }
+
+  function updateGesture() {
+    const { mid, dist } = pinchInfo();
+    const before = SW();
+    ui.slotW = clamp((gesture.slotW * dist) / gesture.dist, MIN_SW, MAX_SW);
+    if (SW() !== before) render();
+    keepAnchor(gesture.anchor, mid.x);
+    board.scrollTop = gesture.top - (mid.y - gesture.mid.y);
+  }
+
+  function zoomAt(clientX, factor) {
+    const wr = wave.getBoundingClientRect();
+    const anchor = (clientX - wr.left) / SW();
+    ui.slotW = clamp(ui.slotW * factor, MIN_SW, MAX_SW);
+    render();
+    keepAnchor(anchor, clientX);
+    syncEditor();
+  }
+
+  function zoomCenter(factor) {
+    const br = board.getBoundingClientRect();
+    zoomAt(br.left + NAME_W + (br.width - NAME_W) / 2, factor);
+  }
+
+  wave.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    // 同一個 pointer 又按下，表示上一次的放開事件漏接了：先把舊筆畫收尾
+    if (pointers.has(e.pointerId)) {
+      pointers.delete(e.pointerId);
+      if (stroke) endStroke(true);
+      if (pointers.size < 2) gesture = null;
+    }
+    try { wave.setPointerCapture(e.pointerId); } catch { /* 略過 */ }
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pointers.size === 2) {
+      cancelStroke();
+      startGesture();
+      return;
+    }
+    if (pointers.size > 2 || gesture) return;
+    e.preventDefault();
+    beginStroke(e);
+  });
+
+  wave.addEventListener('pointermove', (e) => {
+    if (!pointers.has(e.pointerId)) return;
+    // 滑鼠按鍵已經放開卻沒收到 pointerup
+    if (e.pointerType === 'mouse' && e.buttons === 0) {
+      wavePointerEnd(e);
+      return;
+    }
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (gesture) updateGesture();
+    else if (stroke) moveStroke(e);
+  });
+
+  function wavePointerEnd(e) {
+    if (!pointers.has(e.pointerId)) return;
+    pointers.delete(e.pointerId);
+    if (gesture) {
+      if (pointers.size < 2) {
+        gesture = null;
+        syncEditor();
+      }
+      return;
+    }
+    if (stroke) endStroke(e.type === 'pointercancel' || e.type === 'lostpointercapture');
+  }
+  wave.addEventListener('pointerup', wavePointerEnd);
+  wave.addEventListener('pointercancel', wavePointerEnd);
+  wave.addEventListener('lostpointercapture', wavePointerEnd);
+
+  board.addEventListener('wheel', (e) => {
+    if (!(e.ctrlKey || e.metaKey)) return;
+    e.preventDefault();
+    zoomAt(e.clientX, Math.exp(-e.deltaY * 0.0025));
+  }, { passive: false });
+
+  names.addEventListener('click', (e) => {
+    const row = e.target.closest('.name-row[data-id]');
+    if (!row) return;
+    const sig = findSig(row.dataset.id);
+    if (!sig) return;
+    ui.sel = sig.id;
+    render();
+    openSignalDialog(sig);
+  });
+
+  // ---------- 編輯器的匯出 ----------
+  const docBase = () => safeName(doc.title, 'timing');
+
+  function exportSVG() {
+    const { svg } = buildExport(doc, SW());
+    return saveBlob(new Blob([svg], { type: 'image/svg+xml' }), `${docBase()}.svg`);
+  }
+
+  async function exportPNG() {
+    const base = buildExport(doc, SW());
+    // iPad 的 canvas 上限約 1,600 萬像素
+    const scale = Math.min(2, Math.sqrt(16e6 / (base.w * base.h)));
+    const img = await loadImage(svgURL(buildExport(doc, SW(), scale).svg));
+    const c = document.createElement('canvas');
+    c.width = Math.round(base.w * scale);
+    c.height = Math.round(base.h * scale);
+    const g = c.getContext('2d');
+    g.fillStyle = '#ffffff';
+    g.fillRect(0, 0, c.width, c.height);
+    g.drawImage(img, 0, 0, c.width, c.height);
+    await saveBlob(await canvasToBlob(c), `${docBase()}.png`);
+  }
+
+  async function copyWaveDrom() {
+    const text = waveDromText(doc);
+    try {
+      await navigator.clipboard.writeText(text);
+      flash('已複製 WaveDrom 文字，可以直接貼給 Claude（也能貼到 wavedrom.com/editor.html 看圖）。');
+    } catch {
+      openDialog({
+        title: 'WaveDrom 文字',
+        html: '<div class="muted small">自動複製失敗，請全選後手動複製。</div>' +
+          `<textarea class="mono" readonly>${esc(text)}</textarea>`,
+        actions: [{ label: '關閉', primary: true, cls: 'primary' }],
+        focus: 'textarea',
+      });
+    }
+  }
+
+  // ---------- 編輯器工具列 ----------
+  document.querySelectorAll('[data-add]').forEach((b) => b.addEventListener('click', () => addSignal(b.dataset.add)));
+  document.querySelectorAll('#tools [data-tool]').forEach((b) => b.addEventListener('click', () => setTool(b.dataset.tool)));
+  $('#undoBtn').addEventListener('click', undo);
+  $('#redoBtn').addEventListener('click', redo);
+  $('#zoomIn').addEventListener('click', () => zoomCenter(1.25));
+  $('#zoomOut').addEventListener('click', () => zoomCenter(1 / 1.25));
+  $('#settingsBtn').addEventListener('click', openSettings);
+  $('#docTitle').addEventListener('click', openSettings);
+  $('#docTitle').addEventListener('keydown', (e) => { if (e.key === 'Enter') openSettings(); });
+  $('#doneBtn').addEventListener('click', closeEditor);
+  $('#deleteBtn').addEventListener('click', deleteEditingItem);
+  $('#copyTextBtn').addEventListener('click', copyWaveDrom);
+  $('#pngBtn').addEventListener('click', guarded(exportPNG));
+  $('#svgBtn').addEventListener('click', guarded(exportSVG));
+
+  // =====================================================================
+  //  筆記：資料、復原、保存
+  // =====================================================================
+  const nb = { title: '', strokes: [], items: [] };
+  let nbHistory = [];
+  let nbFuture = [];
+  let nbSaveTimer = 0;
+
+  function normalizeStrokes(list) {
+    if (!Array.isArray(list)) return [];
+    const out = [];
+    for (const s of list) {
+      if (!s || !Array.isArray(s.p)) continue;
+      const p = s.p.slice(0, s.p.length - (s.p.length % 3)).map(Number);
+      if (!p.length || p.some((v) => !Number.isFinite(v))) continue;
+      out.push({
+        t: s.t === 'hl' || s.t === 'mono' ? s.t : 'pen',
+        c: /^#[0-9a-f]{6}$/i.test(s.c) ? s.c : INK,
+        w: num(s.w, 0.5, 60, 3),
+        pr: s.pr ? 1 : 0,
+        p,
+      });
+    }
+    return out;
+  }
+
+  function normalizeNotebook(raw) {
+    if (!raw || typeof raw !== 'object') throw new Error('不是 TimingPad 的檔案');
+    if (Array.isArray(raw.signals)) {
+      // v0.1 的單張時序圖檔
+      return {
+        title: String(raw.title ?? ''),
+        strokes: normalizeStrokes(raw.sketch && raw.sketch.strokes),
+        items: [{ id: uid(), type: 'timing', x: 40, y: 40, doc: normalizeDoc(raw) }],
+      };
+    }
+    if (!Array.isArray(raw.items) && !Array.isArray(raw.strokes)) throw new Error('不是 TimingPad 的檔案');
+    const items = [];
+    const seen = new Set();
+    const P = (v) => num(v, -1e6, 1e6, 0);
+    for (const it of raw.items || []) {
+      if (!it || !['timing', 'image', 'shape', 'arrow'].includes(it.type)) continue;
+      try {
+        let id = typeof it.id === 'string' && it.id ? it.id : uid();
+        while (seen.has(id)) id = uid();
+        seen.add(id);
+        if (it.type === 'timing') {
+          items.push({ id, type: 'timing', x: P(it.x), y: P(it.y), doc: normalizeDoc(it.doc) });
+        } else if (it.type === 'image') {
+          // 只收內嵌的圖片（data URL），外部網址會讓匯出整頁圖片失敗
+          if (typeof it.src !== 'string' || !IMG_SRC.test(it.src)) continue;
+          items.push({
+            id, type: 'image', x: P(it.x), y: P(it.y),
+            w: num(it.w, 4, 2e4, 200), h: num(it.h, 4, 2e4, 150), src: it.src,
+          });
+        } else if (it.type === 'shape') {
+          const S = SHAPES[it.k];
+          if (!S) continue;
+          if (it.k === 'text' && !String(it.t ?? '').trim()) continue;   // 空的文字方塊沒有意義
+          items.push({
+            id, type: 'shape', k: it.k, x: P(it.x), y: P(it.y),
+            w: num(it.w, 8, 5000, S.w), h: num(it.h, 8, 5000, S.h),
+            c: HEX.test(it.c) ? it.c : it.k === 'sticky' ? STICKY_COLORS[0] : INK, t: String(it.t ?? ''),
+            n: int(it.n, 2, 4, 2), dbl: it.dbl ? 1 : 0, qn: it.qn ? 1 : 0, rst: it.rst ? 1 : 0,
+          });
+        } else {
+          items.push({
+            id, type: 'arrow', a1: normAtt(it.a1), a2: normAtt(it.a2),
+            x1: P(it.x1), y1: P(it.y1), x2: P(it.x2), y2: P(it.y2),
+            c: HEX.test(it.c) ? it.c : INK, t: String(it.t ?? ''),
+            hd: ['end', 'both', 'none', 'start'].includes(it.hd) ? it.hd : 'end',
+            rt: it.rt === 'elbow' ? 'elbow' : 'line',
+            b: num(it.b, -1e4, 1e4, 0), la: num(it.la, -10, 10, -Math.PI / 2), dash: it.dash ? 1 : 0,
+          });
+        }
+      } catch { /* 略過壞掉的項目 */ }
+    }
+    // 箭頭黏著的方塊不存在時，改成不黏（停在原本記錄的位置）
+    const shapeIds = new Set(items.filter((x) => x.type === 'shape').map((x) => x.id));
+    for (const a of items) {
+      if (a.type !== 'arrow') continue;
+      if (a.a1 && !shapeIds.has(a.a1.id)) a.a1 = null;
+      if (a.a2 && !shapeIds.has(a.a2.id)) a.a2 = null;
+    }
+    return { title: String(raw.title ?? ''), strokes: normalizeStrokes(raw.strokes), items };
+  }
+
+  function normAtt(a) {
+    if (!a || typeof a !== 'object' || typeof a.id !== 'string') return null;
+    if (a.f) return { id: a.id, f: 1 };
+    if (!Number.isFinite(a.u) || !Number.isFinite(a.v)) return null;
+    const o = { id: a.id, u: clamp(a.u, 0, 1), v: clamp(a.v, 0, 1) };
+    if (typeof a.p === 'string') o.p = a.p;
+    return o;
+  }
+
+  const nbData = () => ({ app: 'TimingPad', version: 2, title: nb.title, strokes: nb.strokes, items: nb.items });
+
+  function nbSaveNow() {
+    clearTimeout(nbSaveTimer);
+    const before = storageFull;
+    try {
+      localStorage.setItem(NB_KEY, JSON.stringify(nbData()));
+      storageFull = false;
+    } catch {
+      storageFull = true;
+    }
+    if (before !== storageFull) updateHint();
+    return !storageFull;
+  }
+
+  function nbSaveSoon() {
+    clearTimeout(nbSaveTimer);
+    nbSaveTimer = setTimeout(nbSaveNow, 400);
+  }
+
+  function loadNotebook() {
+    try {
+      const raw = localStorage.getItem(NB_KEY);
+      if (raw) {
+        Object.assign(nb, normalizeNotebook(JSON.parse(raw)));
+        return;
+      }
+    } catch { /* 讀不到就重建 */ }
+    // 第一次開，或從舊版（單張時序圖＋側邊手繪）升級
+    let items = [];
+    let strokes = [];
+    try {
+      const old = localStorage.getItem(OLD_DOC_KEY);
+      if (old) items = [{ id: uid(), type: 'timing', x: 40, y: 40, doc: normalizeDoc(JSON.parse(old)) }];
+    } catch { /* 略過 */ }
+    try {
+      strokes = normalizeStrokes(JSON.parse(localStorage.getItem(OLD_SKETCH_KEY) || '[]'));
+    } catch { /* 略過 */ }
+    if (!items.length && !strokes.length) items = [{ id: uid(), type: 'timing', x: 40, y: 40, doc: sampleDoc() }];
+    nb.items = items;
+    nb.strokes = strokes;
+    if (nbSaveNow()) {
+      localStorage.removeItem(OLD_DOC_KEY);
+      localStorage.removeItem(OLD_SKETCH_KEY);
+    }
+  }
+
+  function pushNbHistory(entry) {
+    nbHistory.push(entry);
+    if (nbHistory.length > MAX_HISTORY) nbHistory.shift();
+    nbFuture = [];
+  }
+
+  // 筆畫與時序圖都視為不可變物件：改動時換成新陣列，復原紀錄只存陣列參照
+  function nbCommit(next) {
+    pushNbHistory({ strokes: nb.strokes, items: nb.items, title: nb.title });
+    if (next.strokes) nb.strokes = next.strokes;
+    if (next.items) nb.items = next.items;
+    nbChanged();
+  }
+
+  function nbChanged() {
+    baseDirty = true;
+    scheduleDraw();
+    nbSaveSoon();
+    renderRail();
+  }
+
+  function nbUndo() {
+    if (!nbHistory.length) return;
+    lasso = null;
+    nbFuture.push({ strokes: nb.strokes, items: nb.items, title: nb.title });
+    Object.assign(nb, nbHistory.pop());
+    nbChanged();
+  }
+
+  function nbRedo() {
+    if (!nbFuture.length) return;
+    lasso = null;
+    nbHistory.push({ strokes: nb.strokes, items: nb.items, title: nb.title });
+    Object.assign(nb, nbFuture.pop());
+    nbChanged();
+  }
+
+  // =====================================================================
+  //  筆記：畫布繪製
+  // =====================================================================
+  const base = document.createElement('canvas');
+  let baseDirty = true;
+  let drawQueued = false;
+  let cssW = 0;
+  let cssH = 0;
+  let dpr = 1;
+  const boundsCache = new WeakMap();
+  let itemImgs = new WeakMap();
+  const V = () => ui.view;
+
+  function toPage(cx, cy) {
+    const r = canvas.getBoundingClientRect();
+    return { x: (cx - r.left) / V().k + V().x, y: (cy - r.top) / V().k + V().y };
+  }
+
+  function setPageTransform(c) {
+    const { x, y, k } = V();
+    c.setTransform(dpr * k, 0, 0, dpr * k, -x * dpr * k, -y * dpr * k);
+  }
+
+  const widthAt = (s, i) => (s.pr ? s.w * (0.3 + 1.2 * s.p[i * 3 + 2]) : s.w);
+
+  function strokeBounds(s) {
+    let b = boundsCache.get(s);
+    if (b) return b;
+    let x0 = Infinity;
+    let y0 = Infinity;
+    let x1 = -Infinity;
+    let y1 = -Infinity;
+    for (let i = 0; i < s.p.length; i += 3) {
+      x0 = Math.min(x0, s.p[i]);
+      y0 = Math.min(y0, s.p[i + 1]);
+      x1 = Math.max(x1, s.p[i]);
+      y1 = Math.max(y1, s.p[i + 1]);
+    }
+    const m = (s.w * (s.pr ? 1.5 : 1)) / 2 + 1;
+    b = { x0: x0 - m, y0: y0 - m, x1: x1 + m, y1: y1 + m };
+    boundsCache.set(s, b);
+    return b;
+  }
+
+  function paintStroke(c, s) {
+    const p = s.p;
+    const n = p.length / 3;
+    if (!n) return;
+    c.save();
+    c.lineCap = 'round';
+    c.lineJoin = 'round';
+    c.strokeStyle = s.c;
+    c.fillStyle = s.c;
+    if (s.t === 'hl') c.globalAlpha = 0.3;
+    if (n === 1) {
+      c.beginPath();
+      c.arc(p[0], p[1], Math.max(0.5, widthAt(s, 0) / 2), 0, Math.PI * 2);
+      c.fill();
+    } else if (!s.pr) {
+      c.lineWidth = s.w;
+      c.beginPath();
+      c.moveTo(p[0], p[1]);
+      for (let i = 1; i < n - 1; i++) {
+        c.quadraticCurveTo(p[i * 3], p[i * 3 + 1], (p[i * 3] + p[i * 3 + 3]) / 2, (p[i * 3 + 1] + p[i * 3 + 4]) / 2);
+      }
+      c.lineTo(p[(n - 1) * 3], p[(n - 1) * 3 + 1]);
+      c.stroke();
+    } else {
+      // Pencil：每一小段依壓力用不同粗細
+      let sx = p[0];
+      let sy = p[1];
+      for (let i = 1; i < n; i++) {
+        const x = p[i * 3];
+        const y = p[i * 3 + 1];
+        const last = i === n - 1;
+        const ex = last ? x : (x + p[i * 3 + 3]) / 2;
+        const ey = last ? y : (y + p[i * 3 + 4]) / 2;
+        c.lineWidth = (widthAt(s, i - 1) + widthAt(s, i)) / 2;
+        c.beginPath();
+        c.moveTo(sx, sy);
+        c.quadraticCurveTo(x, y, ex, ey);
+        c.stroke();
+        sx = ex;
+        sy = ey;
+      }
+    }
+    c.restore();
+  }
+
+  // 兩線段的最短距離（相交時是 0）
+  function segDist(ax, ay, bx, by, cx, cy, dx, dy) {
+    const side = (px, py, qx, qy, rx, ry) => Math.sign((qx - px) * (ry - py) - (qy - py) * (rx - px));
+    const s1 = side(ax, ay, bx, by, cx, cy);
+    const s2 = side(ax, ay, bx, by, dx, dy);
+    const s3 = side(cx, cy, dx, dy, ax, ay);
+    const s4 = side(cx, cy, dx, dy, bx, by);
+    if (s1 * s2 < 0 && s3 * s4 < 0) return 0;
+    return Math.min(distToSeg(ax, ay, cx, cy, dx, dy), distToSeg(bx, by, cx, cy, dx, dy),
+      distToSeg(cx, cy, ax, ay, bx, by), distToSeg(dx, dy, ax, ay, bx, by));
+  }
+
+  const halfWidth = (s, pr) => (s.pr ? s.w * (0.3 + 1.2 * pr) : s.w) / 2;
+
+  // 橡皮擦從 a 掃到 b（半徑 r）有沒有碰到這條筆畫
+  function strokeTouched(s, a, b, r) {
+    const bb = strokeBounds(s);
+    if (bb.x1 < Math.min(a.x, b.x) - r || bb.x0 > Math.max(a.x, b.x) + r ||
+      bb.y1 < Math.min(a.y, b.y) - r || bb.y0 > Math.max(a.y, b.y) + r) return false;
+    const p = s.p;
+    const n = p.length / 3;
+    if (n === 1) return distToSeg(p[0], p[1], a.x, a.y, b.x, b.y) <= r + halfWidth(s, p[2]);
+    for (let i = 1; i < n; i++) {
+      const d = segDist(p[i * 3 - 3], p[i * 3 - 2], p[i * 3], p[i * 3 + 1], a.x, a.y, b.x, b.y);
+      if (d <= r + Math.max(halfWidth(s, p[i * 3 - 1]), halfWidth(s, p[i * 3 + 2]))) return true;
+    }
+    return false;
+  }
+
+  // 像素橡皮擦：把筆畫被橡皮擦掃過的部分切掉，剩下的分成幾段。
+  // 沒碰到就回傳原物件。筆畫中心線離橡皮擦不到「半徑＋半個筆寬」的部分都切掉，
+  // 這樣切口的圓頭剛好落在橡皮擦的邊上，不會留下一截墨水。
+  function cutStroke(s, a, b, r) {
+    if (!strokeTouched(s, a, b, r)) return s;
+    const p = s.p;
+    const n = p.length / 3;
+    if (n === 1) return [];
+    const step = Math.max(0.4 / V().k, r / 4);
+    const inside = (x, y, pr) => distToSeg(x, y, a.x, a.y, b.x, b.y) <= r + halfWidth(s, pr);
+    const runs = [];
+    let cur = [];
+    const put = (x, y, pr) => {
+      if (inside(x, y, pr)) {
+        if (cur.length) runs.push(cur);
+        cur = [];
+      } else {
+        cur.push(r1(x), r1(y), Math.round(pr * 100) / 100);
+      }
+    };
+    put(p[0], p[1], p[2]);
+    for (let i = 1; i < n; i++) {
+      const x0 = p[i * 3 - 3];
+      const y0 = p[i * 3 - 2];
+      const p0 = p[i * 3 - 1];
+      const x1 = p[i * 3];
+      const y1 = p[i * 3 + 1];
+      const p1 = p[i * 3 + 2];
+      const reach = r + Math.max(halfWidth(s, p0), halfWidth(s, p1)) + step;
+      if (segDist(x0, y0, x1, y1, a.x, a.y, b.x, b.y) <= reach) {
+        // 靠近橡皮擦的這一段切細，才切得準
+        const m = Math.max(1, Math.ceil(Math.hypot(x1 - x0, y1 - y0) / step));
+        for (let j = 1; j <= m; j++) {
+          const t = j / m;
+          put(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, p0 + (p1 - p0) * t);
+        }
+      } else {
+        put(x1, y1, p1);
+      }
+    }
+    if (cur.length) runs.push(cur);
+    return runs.filter((q) => q.length >= 6).map((q) => ({ ...s, p: q }));
+  }
+
+  // 時序圖卡片：用 SVG 轉成圖片畫進畫布；以物件本身當快取鍵，改動時物件會換新
+  function itemVisual(item) {
+    let e = itemImgs.get(item);
+    if (e) return e;
+    const { svg, w, h } = buildExport(item.doc, item.doc.slotW);
+    const img = new Image();
+    e = { img, w, h, ready: false };
+    const entry = e;
+    e.promise = new Promise((res) => {
+      img.onload = () => {
+        entry.ready = true;
+        baseDirty = true;
+        scheduleDraw();
+        res(entry);
+      };
+      img.onerror = () => res(entry);
+    });
+    img.src = svgURL(svg);
+    itemImgs.set(item, e);
+    return e;
+  }
+
+  // 找時序圖卡片（方塊與箭頭另外由 hitDiagram 找）
+  function itemAt(px, py) {
+    for (let i = nb.items.length - 1; i >= 0; i--) {
+      const it = nb.items[i];
+      if (it.type !== 'timing') continue;
+      const e = itemVisual(it);
+      if (px >= it.x && px <= it.x + e.w && py >= it.y && py <= it.y + e.h) return it;
+    }
+    return null;
+  }
+
+  function paintItem(c, item, x, y, k, shadow) {
+    const e = itemVisual(item);
+    c.save();
+    if (shadow) {
+      c.shadowColor = 'rgba(15, 23, 32, 0.12)';
+      c.shadowBlur = 10 * dpr;
+      c.shadowOffsetY = 2 * dpr;
+    }
+    c.fillStyle = '#ffffff';
+    c.fillRect(x, y, e.w, e.h);
+    c.restore();
+    if (e.ready) c.drawImage(e.img, x, y, e.w, e.h);
+    c.lineWidth = 1 / k;
+    c.strokeStyle = '#d8dee4';
+    c.strokeRect(x, y, e.w, e.h);
+  }
+
+  // 匯入的圖片：同一份圖片資料只解碼一次
+  const srcImgs = new Map();
+
+  function imageEntry(src) {
+    let e = srcImgs.get(src);
+    if (e) return e;
+    const img = new Image();
+    e = { img, ready: false };
+    const entry = e;
+    e.promise = new Promise((res) => {
+      img.onload = () => {
+        entry.ready = true;
+        baseDirty = true;
+        scheduleDraw();
+        res(entry);
+      };
+      img.onerror = () => res(entry);
+    });
+    img.src = src;
+    srcImgs.set(src, e);
+    return e;
+  }
+
+  function paintImage(c, it) {
+    const e = imageEntry(it.src);
+    if (e.ready) {
+      c.drawImage(e.img, it.x, it.y, it.w, it.h);
+    } else {
+      c.fillStyle = '#eef1f4';
+      c.fillRect(it.x, it.y, it.w, it.h);
+    }
+  }
+
+  // 時序圖與圖片（「卡片」）：依陣列順序疊放，都在方塊、箭頭、手寫之下
+  function paintCard(c, it, k) {
+    if (it.type === 'timing') paintItem(c, it, it.x, it.y, k, true);
+    else if (it.type === 'image') paintImage(c, it);
+  }
+
+  // 任何項目的外框（頁面座標）
+  function itemBox(it, get) {
+    if (it.type === 'timing') {
+      const e = itemVisual(it);
+      return { x0: it.x, y0: it.y, x1: it.x + e.w, y1: it.y + e.h };
+    }
+    if (it.type === 'image') return { x0: it.x, y0: it.y, x1: it.x + it.w, y1: it.y + it.h };
+    return diagramBounds(it, get || getter());
+  }
+
+  // 點到哪張卡片（時序圖或圖片），上層的優先
+  function cardAt(px, py) {
+    for (let i = nb.items.length - 1; i >= 0; i--) {
+      const it = nb.items[i];
+      if (it.type !== 'timing' && it.type !== 'image') continue;
+      const b = itemBox(it);
+      if (px >= b.x0 && px <= b.x1 && py >= b.y0 && py <= b.y1) return it;
+    }
+    return null;
+  }
+
+  // 時序圖左上角的「編輯」按鈕：不管畫筆開不開、用筆還是手指，點它都能打開編輯器
+  const BADGE_W = 62;
+  const BADGE_H = 28;
+  const BADGE_S = 26;   // 縮小時改用的小按鈕（只有 ✎）
+
+  let titleMeasure = null;
+  // 時序圖標題在卡片上的寬度（頁面座標），和 buildExport 的標題字型一致
+  function titleWidth(t) {
+    if (!titleMeasure) titleMeasure = document.createElement('canvas').getContext('2d');
+    titleMeasure.font = `700 16px ${FONT}`;
+    return titleMeasure.measureText(t).width;
+  }
+
+  function badgeRects() {
+    const v = V();
+    const out = [];
+    for (const it of nb.items) {
+      if (it.type !== 'timing') continue;
+      const e = itemVisual(it);
+      const moving = act && act.kind === 'move' && act.item === it;
+      // 用套索拖曳時，按鈕跟著時序圖走
+      const lm = act && act.kind === 'lmove' && act.moved && lasso && lasso.ids.has(it.id);
+      const x = moving ? act.x : it.x + (lm ? act.dx : 0);
+      const y = moving ? act.y : it.y + (lm ? act.dy : 0);
+      const k = v.k;
+      const sx0 = (x - v.x) * k;
+      const sy0 = (y - v.y) * k;
+      const titled = !!it.doc.title;
+      // 放在左上角。
+      // 1. 放得下完整按鈕：沒標題時放在訊號名稱欄上方（卡片頂端到刻度列底）；
+      //    有標題時放在標題下面、刻度列左邊那一格，不蓋到標題。
+      // 2. 放不下（縮小時）：換成只有 ✎ 的小按鈕。沒標題放同一格；有標題放在標題文字右邊。
+      // 3. 再小：小按鈕放在卡片左邊外面（卡片多半上下排，放上面會蓋到上一張）。
+      const cellTop = titled ? CARD_PAD + CARD_TITLE_H : 0;
+      const cellH = (titled ? RULER_H : CARD_PAD + RULER_H) * k;
+      const cellW = (CARD_PAD + NAME_W) * k;
+      let r = null;
+      if (cellH + 4 >= BADGE_H && cellW >= BADGE_W + CARD_PAD * k + 8) {
+        r = { x: sx0 + CARD_PAD * k, y: sy0 + cellTop * k + cellH / 2 - BADGE_H / 2, w: BADGE_W, h: BADGE_H };
+      } else if (!titled && cellH + 4 >= BADGE_S) {
+        r = { x: sx0 + Math.max(4, CARD_PAD * k), y: sy0 + cellH / 2 - BADGE_S / 2, w: BADGE_S, h: BADGE_S, mini: true };
+      } else if (titled && (CARD_PAD + CARD_TITLE_H) * k + 4 >= BADGE_S) {
+        const tw = titleWidth(it.doc.title) * k;
+        const bx = sx0 + CARD_PAD * k + tw + 8;
+        if (bx + BADGE_S <= sx0 + e.w * k) {
+          r = { x: bx, y: sy0 + (CARD_PAD + 12) * k - BADGE_S / 2, w: BADGE_S, h: BADGE_S, mini: true };
+        }
+      }
+      if (!r) r = { x: sx0 - BADGE_S - 6, y: sy0, w: BADGE_S, h: BADGE_S, mini: true };
+      r.id = it.id;
+      if (r.x + r.w < 0 || r.x > cssW || r.y + r.h < 0 || r.y > cssH) continue;
+      out.push(r);
+    }
+    return out;
+  }
+
+  function badgeAt(clientX, clientY) {
+    const cr = canvas.getBoundingClientRect();
+    const x = clientX - cr.left;
+    const y = clientY - cr.top;
+    const list = badgeRects();
+    for (let i = list.length - 1; i >= 0; i--) {
+      const r = list[i];
+      if (x >= r.x - 4 && x <= r.x + r.w + 4 && y >= r.y - 4 && y <= r.y + r.h + 4) return r.id;
+    }
+    return null;
+  }
+
+  function drawBadges(c) {
+    c.setTransform(dpr, 0, 0, dpr, 0, 0);
+    for (const r of badgeRects()) {
+      c.beginPath();
+      roundRectPath(c, r.x, r.y, r.w, r.h, r.h / 2);
+      c.fillStyle = badgeDown && badgeDown.id === r.id ? '#0060df' : '#0a84ff';
+      c.fill();
+      c.fillStyle = '#ffffff';
+      c.font = `600 14px ${FONT}`;
+      c.textAlign = 'center';
+      c.textBaseline = 'middle';
+      c.fillText(r.mini ? '✎' : '✎ 編輯', r.x + r.w / 2, r.y + r.h / 2 + 0.5);
+    }
+  }
+
+  function drawGrid(c) {
+    if (!ui.grid) return;
+    const { x, y, k } = V();
+    const step = 24 * k;
+    if (step < 8) return;
+    c.setTransform(dpr, 0, 0, dpr, 0, 0);
+    c.fillStyle = '#d5dbe1';
+    const ox = (((-x * k) % step) + step) % step;
+    const oy = (((-y * k) % step) + step) % step;
+    for (let gx = ox; gx < cssW; gx += step) {
+      for (let gy = oy; gy < cssH; gy += step) c.fillRect(gx - 0.75, gy - 0.75, 1.5, 1.5);
+    }
+  }
+
+  function rebuildBase() {
+    if (base.width !== canvas.width || base.height !== canvas.height) {
+      base.width = canvas.width;
+      base.height = canvas.height;
+    }
+    const c = base.getContext('2d');
+    c.setTransform(1, 0, 0, 1, 0, 0);
+    c.fillStyle = '#ffffff';
+    c.fillRect(0, 0, base.width, base.height);
+    drawGrid(c);
+    setPageTransform(c);
+    const { x, y, k } = V();
+    const vx1 = x + cssW / k;
+    const vy1 = y + cssH / k;
+    for (const it of nb.items) {
+      if (it.type !== 'timing' && it.type !== 'image') continue;
+      if (act && act.kind === 'move' && act.item === it) continue;
+      if (drag && drag.hide.has(it.id)) continue;
+      const b = itemBox(it);
+      if (b.x1 < x || b.x0 > vx1 || b.y1 < y || b.y0 > vy1) continue;
+      paintCard(c, it, k);
+    }
+    // 方塊、元件在時序圖之上，箭頭再上一層，手寫在最上面
+    const get = getter();
+    const view = { x0: x, y0: y, x1: vx1, y1: vy1 };
+    paintDiagram(c, get, (it) => !(drag && drag.hide.has(it.id)), view);
+    const hideS = act && act.kind === 'lmove' && act.moved && lasso ? lasso.strokes : null;
+    for (const s of nb.strokes) {
+      if (hideS && hideS.has(s)) continue;
+      const b = strokeBounds(s);
+      if (b.x1 < x || b.x0 > vx1 || b.y1 < y || b.y0 > vy1) continue;
+      paintStroke(c, s);
+    }
+    baseDirty = false;
+  }
+
+  function drawCanvas() {
+    drawQueued = false;
+    if (!cssW || !cssH) return;
+    if (baseDirty) rebuildBase();
+    sctx.setTransform(1, 0, 0, 1, 0, 0);
+    sctx.drawImage(base, 0, 0);
+    setPageTransform(sctx);
+    const k = V().k;
+    if (act && act.kind === 'move') {
+      paintItem(sctx, act.item, act.x, act.y, k, true);
+      const e = itemVisual(act.item);
+      sctx.lineWidth = 2 / k;
+      sctx.strokeStyle = '#1f6feb';
+      sctx.strokeRect(act.x, act.y, e.w, e.h);
+    }
+    // 拖曳中的方塊與箭頭畫在上層，底圖不用每一格重畫
+    if (drag) {
+      const get = getter();
+      for (const o of drag.map.values()) {
+        if (o.type === 'image') paintImage(sctx, o);
+        else if (o.type === 'timing') paintItem(sctx, o, o.x, o.y, k, true);
+      }
+      paintDiagram(sctx, get, (it) => drag.hide.has(it.id), null, drag.extra);
+    }
+    const snapPt = act ? act.snapPt : tool() === 'arrow' ? hoverSnap : null;
+    if (snapPt) {
+      sctx.beginPath();
+      sctx.arc(snapPt.x, snapPt.y, 6 / k, 0, Math.PI * 2);
+      sctx.fillStyle = 'rgba(31, 111, 235, 0.25)';
+      sctx.fill();
+      sctx.lineWidth = 1.5 / k;
+      sctx.strokeStyle = '#1f6feb';
+      sctx.stroke();
+    }
+    if (act && act.kind === 'draw') paintStroke(sctx, act.s);
+    if (hover && tool() === 'eraser') {
+      sctx.beginPath();
+      sctx.arc(hover.x, hover.y, eraseR(), 0, Math.PI * 2);
+      sctx.lineWidth = 1 / k;
+      sctx.strokeStyle = '#6b7785';
+      sctx.stroke();
+    }
+    drawSelection(sctx);
+    drawLasso(sctx);
+    drawBadges(sctx);
+    updateSelBar();
+  }
+
+  function scheduleDraw() {
+    if (drawQueued) return;
+    drawQueued = true;
+    requestAnimationFrame(drawCanvas);
+  }
+
+  function viewChanged() {
+    baseDirty = true;
+    scheduleDraw();
+    zoomBtn.textContent = `${Math.round(V().k * 100)}%`;
+  }
+
+  // 以畫面中心為準縮放到指定倍率
+  function setZoom(k) {
+    const v = V();
+    const cx = v.x + cssW / v.k / 2;
+    const cy = v.y + cssH / v.k / 2;
+    v.k = clamp(k, SK_MIN_K, SK_MAX_K);
+    v.x = cx - cssW / v.k / 2;
+    v.y = cy - cssH / v.k / 2;
+    viewChanged();
+    saveUISoon();
+  }
+
+  function resizeStage() {
+    const r = stage.getBoundingClientRect();
+    cssW = Math.round(r.width);
+    cssH = Math.round(r.height);
+    dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.max(1, Math.round(cssW * dpr));
+    canvas.height = Math.max(1, Math.round(cssH * dpr));
+    canvas.style.width = `${cssW}px`;
+    canvas.style.height = `${cssH}px`;
+    baseDirty = true;
+    drawCanvas();
+  }
+
+  function contentBounds() {
+    let b = null;
+    const add = (x0, y0, x1, y1) => {
+      if (!b) b = { x0, y0, x1, y1 };
+      else b = { x0: Math.min(b.x0, x0), y0: Math.min(b.y0, y0), x1: Math.max(b.x1, x1), y1: Math.max(b.y1, y1) };
+    };
+    for (const s of nb.strokes) {
+      const sb = strokeBounds(s);
+      add(sb.x0, sb.y0, sb.x1, sb.y1);
+    }
+    const get = getter();
+    for (const it of nb.items) {
+      const ib = itemBox(it, get);
+      add(ib.x0, ib.y0, ib.x1, ib.y1);
+    }
+    return b;
+  }
+
+  function fitView() {
+    const b = contentBounds();
+    const v = V();
+    if (!b) {
+      v.x = 0;
+      v.y = 0;
+      v.k = 1;
+    } else {
+      const pad = 30;
+      const w = b.x1 - b.x0 + pad * 2;
+      const h = b.y1 - b.y0 + pad * 2;
+      const k = clamp(Math.min(cssW / w, cssH / h), SK_MIN_K, 2);
+      v.k = k;
+      v.x = b.x0 - pad - (cssW / k - w) / 2;
+      v.y = b.y0 - pad - (cssH / k - h) / 2;
+    }
+    viewChanged();
+    saveUI();
+  }
+
+  // =====================================================================
+  //  筆記：方塊、元件與箭頭（block diagram、狀態機）
+  //   shape：{ id, type:'shape', k, x, y, w, h, c, t, n, dbl, qn, rst }
+  //     k 是種類；t 是文字；n 是邏輯閘的輸入數、MUX／DEMUX 的路數；
+  //     dbl：狀態畫雙圈；qn、rst：DFF 多畫 Q̅ 輸出與重置腳
+  //   arrow：{ id, type:'arrow', a1, a2, x1, y1, x2, y2, c, t, hd, rt, b, la, dash }
+  //     a1／a2 是兩端黏著的位置：
+  //       { id, u, v, p }：黏在方塊上的相對位置（0～1），p 是接腳名稱
+  //       { id, f:1 }    ：黏在狀態圓圈上，自動找圓周上的點
+  //       null           ：沒黏，停在 (x, y)
+  //     hd：箭頭在哪端；rt：'line' 直線（b 是拉彎量）或 'elbow' 直角（b 是中段位移）；
+  //     la：自迴圈在圓圈上的角度
+  // =====================================================================
+  const SHAPES = {
+    rect: { name: '方框', w: 140, h: 70, inside: true },
+    round: { name: '圓角方框', w: 140, h: 70, inside: true },
+    diamond: { name: '菱形', w: 120, h: 80, inside: true },
+    text: { name: '文字', w: 120, h: 34, inside: true },
+    sticky: { name: '便利貼', w: 170, h: 170, inside: true },
+    state: { name: '狀態', w: 88, h: 88, inside: true, bubble: true },
+    and: { name: 'AND', w: 84, h: 56, gate: true },
+    or: { name: 'OR', w: 84, h: 56, gate: true },
+    xor: { name: 'XOR', w: 84, h: 56, gate: true },
+    nand: { name: 'NAND', w: 90, h: 56, gate: true },
+    nor: { name: 'NOR', w: 90, h: 56, gate: true },
+    xnor: { name: 'XNOR', w: 90, h: 56, gate: true },
+    not: { name: 'NOT', w: 78, h: 44, gate: true },
+    buf: { name: 'BUF', w: 72, h: 44, gate: true },
+    dff: { name: 'DFF', w: 108, h: 112 },
+    mux: { name: 'MUX', w: 60, h: 112 },
+    demux: { name: 'DEMUX', w: 60, h: 112 },
+  };
+  const MULTI_IN = ['and', 'or', 'xor', 'nand', 'nor', 'xnor'];
+  const INV = ['nand', 'nor', 'xnor', 'not'];
+  const SH_LW = 1.6;
+  const AR_LW = 1.8;
+  const GALLERY = [
+    ['基本', [{ k: 'rect' }, { k: 'round' }, { k: 'diamond' }, { k: 'text' }]],
+    ['連線', [
+      { arrow: 'end', label: '箭頭' },
+      { arrow: 'both', label: '雙向箭頭' },
+      { arrow: 'none', label: '連線' },
+      { arrow: 'end', rt: 'elbow', label: '直角箭頭' },
+    ]],
+    ['狀態機', [{ k: 'state' }, { k: 'state', o: { dbl: 1 }, label: '雙圈狀態' }]],
+    ['邏輯閘', [
+      { k: 'and' }, { k: 'or' }, { k: 'xor' }, { k: 'not' },
+      { k: 'nand' }, { k: 'nor' }, { k: 'xnor' }, { k: 'buf' },
+    ]],
+    ['元件', [{ k: 'dff' }, { k: 'mux' }, { k: 'mux', o: { n: 4 }, label: 'MUX 4:1' }, { k: 'demux' }]],
+  ];
+
+  let selId = null;   // 選取中的方塊或箭頭
+  let drag = null;    // 拖曳中的暫時物件：{ map: id→暫時物件, hide: 底圖不畫的 id, extra: 還沒加進筆記的新箭頭 }
+
+  // 依 id 找物件；拖曳中的以暫時物件為準
+  function getter() {
+    const m = new Map();
+    for (const it of nb.items) m.set(it.id, it);
+    if (drag) for (const [id, o] of drag.map) m.set(id, o);
+    return (id) => m.get(id);
+  }
+
+  const unit = (dx, dy) => {
+    const l = Math.hypot(dx, dy) || 1;
+    return { x: dx / l, y: dy / l };
+  };
+
+  function nearestOnSeg(px, py, ax, ay, bx, by) {
+    const dx = bx - ax;
+    const dy = by - ay;
+    const l2 = dx * dx + dy * dy;
+    const t = l2 ? clamp(((px - ax) * dx + (py - ay) * dy) / l2, 0, 1) : 0;
+    return { x: ax + t * dx, y: ay + t * dy };
+  }
+
+  function roundRectPath(c, x, y, w, h, r) {
+    c.moveTo(x + r, y);
+    c.arcTo(x + w, y, x + w, y + h, r);
+    c.arcTo(x + w, y + h, x, y + h, r);
+    c.arcTo(x, y + h, x, y, r);
+    c.arcTo(x, y, x + w, y, r);
+    c.closePath();
+  }
+
+  // 元件的接腳：u、v 是在外框裡的相對位置
+  function pinsOf(s) {
+    const k = s.k;
+    const out = [];
+    if (MULTI_IN.includes(k)) {
+      const n = s.n || 2;
+      for (let i = 0; i < n; i++) out.push({ p: `in${i}`, u: 0, v: (i + 1) / (n + 1) });
+      out.push({ p: 'out', u: 1, v: 0.5 });
+    } else if (k === 'not' || k === 'buf') {
+      out.push({ p: 'in', u: 0, v: 0.5 }, { p: 'out', u: 1, v: 0.5 });
+    } else if (k === 'mux' || k === 'demux') {
+      const n = s.n || 2;
+      const bh = 0.85;
+      for (let i = 0; i < n; i++) {
+        out.push({ p: k === 'mux' ? `in${i}` : `out${i}`, u: k === 'mux' ? 0 : 1, v: (bh * (i + 1)) / (n + 1) });
+      }
+      out.push({ p: k === 'mux' ? 'out' : 'in', u: k === 'mux' ? 1 : 0, v: bh / 2 });
+      out.push({ p: 'sel', u: 0.5, v: 1 });
+    } else if (k === 'dff') {
+      const bh = s.rst ? 0.86 : 1;
+      out.push({ p: 'D', u: 0, v: 0.3 * bh }, { p: 'CLK', u: 0, v: 0.72 * bh }, { p: 'Q', u: 1, v: 0.3 * bh });
+      if (s.qn) out.push({ p: 'QN', u: 1, v: 0.72 * bh });
+      if (s.rst) out.push({ p: 'RST', u: 0.5, v: 1 });
+    }
+    return out;
+  }
+
+  const labelSize = (s) => (s.k === 'sticky' ? 17 : s.k === 'text' ? 16 : SHAPES[s.k].inside ? 14 : 12);
+  const STICKY_PAD = 14;
+
+  // 便利貼的文字照寬度自動換行（中文逐字、英文盡量在空白處斷）
+  function wrapLines(t, maxW, size) {
+    sctx.save();
+    sctx.font = `${size}px ${FONT}`;
+    const out = [];
+    for (const para of t.split('\n')) {
+      let line = '';
+      for (const ch of para) {
+        const next = line + ch;
+        if (line && sctx.measureText(next).width > maxW) {
+          const sp = line.lastIndexOf(' ');
+          if (ch !== ' ' && sp > 0 && /[\x21-\x7e]$/.test(line)) {
+            out.push(line.slice(0, sp));
+            line = line.slice(sp + 1) + ch;
+          } else {
+            out.push(line);
+            line = ch === ' ' ? '' : ch;
+          }
+        } else {
+          line = next;
+        }
+      }
+      out.push(line);
+    }
+    sctx.restore();
+    return out;
+  }
+
+  function drawText(c, lines, cx, cy, color, size, bg) {
+    c.save();
+    c.font = `${size}px ${FONT}`;
+    c.textAlign = 'center';
+    c.textBaseline = 'middle';
+    const lh = size * 1.3;
+    const y0 = cy - ((lines.length - 1) * lh) / 2;
+    if (bg) {
+      const wmax = Math.max(...lines.map((l) => c.measureText(l).width));
+      c.fillStyle = 'rgba(255, 255, 255, 0.92)';
+      c.fillRect(cx - wmax / 2 - 4, y0 - lh / 2, wmax + 8, lh * lines.length);
+    }
+    c.fillStyle = color;
+    lines.forEach((l, i) => c.fillText(l, cx, y0 + i * lh));
+    c.restore();
+  }
+
+  function measureLabel(t, size) {
+    sctx.save();
+    sctx.font = `${size}px ${FONT}`;
+    const lines = t.split('\n');
+    const w = Math.max(0, ...lines.map((l) => sctx.measureText(l).width));
+    sctx.restore();
+    return { w, h: lines.length * size * 1.3 };
+  }
+
+  // 文字放在哪：方框類在裡面，邏輯閘在下方，MUX／DEMUX 在上方，DFF 在框內中間
+  function drawShapeLabel(c, s) {
+    const col = s.c || INK;
+    if (!s.t) {
+      if (s.k === 'text') drawText(c, ['（文字）'], s.x + s.w / 2, s.y + s.h / 2, '#9aa5b1', 14, false);
+      return;
+    }
+    if (s.k === 'sticky') {
+      const size = labelSize(s);
+      drawText(c, wrapLines(s.t, s.w - STICKY_PAD * 2, size), s.x + s.w / 2, s.y + s.h / 2, INK, size, false);
+      return;
+    }
+    const lines = s.t.split('\n');
+    const size = labelSize(s);
+    const blockH = lines.length * size * 1.3;
+    let cy = s.y + s.h / 2;
+    if (SHAPES[s.k].gate) cy = s.y + s.h + 4 + blockH / 2;
+    else if (s.k === 'mux' || s.k === 'demux') cy = s.y - 4 - blockH / 2;
+    else if (s.k === 'dff') cy = s.y + (s.rst ? s.h * 0.86 : s.h) * 0.5;
+    drawText(c, lines, s.x + s.w / 2, cy, col, size, false);
+  }
+
+  function drawShape(c, s, lw = SH_LW, fill = '#ffffff') {
+    const { x, y, w, h } = s;
+    const kind = s.k;
+    const col = s.c || INK;
+    c.save();
+    c.lineWidth = lw;
+    c.strokeStyle = col;
+    c.lineJoin = 'round';
+    c.lineCap = 'round';
+    const line = (x1, y1, x2, y2) => {
+      c.beginPath();
+      c.moveTo(x1, y1);
+      c.lineTo(x2, y2);
+      c.stroke();
+    };
+    const body = () => {
+      c.fillStyle = fill;
+      c.fill();
+      c.stroke();
+    };
+    const txt = (t, tx, ty, align, size) => {
+      c.fillStyle = col;
+      c.font = `${size}px ${FONT}`;
+      c.textAlign = align;
+      c.textBaseline = 'middle';
+      c.fillText(t, tx, ty);
+    };
+    c.beginPath();
+    if (kind === 'rect') {
+      c.rect(x, y, w, h);
+      body();
+    } else if (kind === 'sticky') {
+      // 便利貼：有陰影的色塊，沒有外框
+      c.shadowColor = 'rgba(0, 0, 0, 0.2)';
+      c.shadowBlur = 10;
+      c.shadowOffsetY = 3;
+      c.fillStyle = HEX.test(s.c) && s.c !== INK ? s.c : STICKY_COLORS[0];
+      c.fillRect(x, y, w, h);
+      c.shadowColor = 'transparent';
+    } else if (kind === 'round') {
+      roundRectPath(c, x, y, w, h, Math.min(14, h / 3, w / 3));
+      body();
+    } else if (kind === 'diamond') {
+      c.moveTo(x + w / 2, y);
+      c.lineTo(x + w, y + h / 2);
+      c.lineTo(x + w / 2, y + h);
+      c.lineTo(x, y + h / 2);
+      c.closePath();
+      body();
+    } else if (kind === 'state') {
+      c.ellipse(x + w / 2, y + h / 2, w / 2, h / 2, 0, 0, Math.PI * 2);
+      body();
+      if (s.dbl && w > 16 && h > 16) {
+        c.beginPath();
+        c.ellipse(x + w / 2, y + h / 2, w / 2 - 5, h / 2 - 5, 0, 0, Math.PI * 2);
+        c.stroke();
+      }
+    } else if (kind === 'mux' || kind === 'demux') {
+      const n = s.n || 2;
+      const bh = h * 0.85;
+      const st = w * 0.22;
+      const bx0 = x + st;
+      const bx1 = x + w - st;
+      const sl = bh * 0.2;
+      if (kind === 'mux') {
+        c.moveTo(bx0, y);
+        c.lineTo(bx1, y + sl);
+        c.lineTo(bx1, y + bh - sl);
+        c.lineTo(bx0, y + bh);
+      } else {
+        c.moveTo(bx0, y + sl);
+        c.lineTo(bx1, y);
+        c.lineTo(bx1, y + bh);
+        c.lineTo(bx0, y + bh - sl);
+      }
+      c.closePath();
+      body();
+      for (let i = 0; i < n; i++) {
+        const yy = y + (bh * (i + 1)) / (n + 1);
+        if (kind === 'mux') {
+          line(x, yy, bx0, yy);
+          txt(String(i), bx0 + 3, yy, 'left', 10);
+        } else {
+          line(bx1, yy, x + w, yy);
+          txt(String(i), bx1 - 3, yy, 'right', 10);
+        }
+      }
+      const ym = y + bh / 2;
+      if (kind === 'mux') line(bx1, ym, x + w, ym);
+      else line(x, ym, bx0, ym);
+      const xm = x + w / 2;
+      const f = (xm - bx0) / (bx1 - bx0);
+      const yb = kind === 'mux' ? y + bh - sl * f : y + bh - sl + sl * f;
+      line(xm, yb, xm, y + h);
+    } else if (kind === 'dff') {
+      const bh = s.rst ? h * 0.86 : h;
+      const st = w * 0.16;
+      const bx0 = x + st;
+      const bx1 = x + w - st;
+      c.rect(bx0, y, bx1 - bx0, bh);
+      body();
+      const yD = y + bh * 0.3;
+      const yC = y + bh * 0.72;
+      line(x, yD, bx0, yD);
+      line(x, yC, bx0, yC);
+      line(bx1, yD, x + w, yD);
+      txt('D', bx0 + 5, yD, 'left', 12);
+      txt('Q', bx1 - 5, yD, 'right', 12);
+      const tw = Math.min(10, (bx1 - bx0) * 0.15);
+      c.beginPath();
+      c.moveTo(bx0, yC - tw * 0.7);
+      c.lineTo(bx0 + tw, yC);
+      c.lineTo(bx0, yC + tw * 0.7);
+      c.stroke();
+      if (s.qn) {
+        line(bx1, yC, x + w, yC);
+        txt('Q', bx1 - 5, yC, 'right', 12);
+        const qw = c.measureText('Q').width;
+        c.save();
+        c.lineWidth = lw * 0.7;
+        line(bx1 - 5 - qw, yC - 8, bx1 - 5, yC - 8);
+        c.restore();
+      }
+      if (s.rst) {
+        line(x + w / 2, y + bh, x + w / 2, y + h);
+        txt('R', x + w / 2, y + bh - 9, 'center', 11);
+      }
+    } else if (SHAPES[kind] && SHAPES[kind].gate) {
+      drawGate(c, s, line, body);
+    }
+    c.restore();
+    drawShapeLabel(c, s);
+  }
+
+  // 邏輯閘：左邊是輸入腳，右邊是輸出腳，取反的在輸出前畫小圓圈
+  function drawGate(c, s, line, body) {
+    const { x, y, w, h } = s;
+    const kind = s.k;
+    const inv = INV.includes(kind);
+    const n = kind === 'not' || kind === 'buf' ? 1 : s.n || 2;
+    const r = inv ? Math.max(3, Math.min(w, h) * 0.08) : 0;
+    const bx0 = x + w * 0.16;
+    const bx1 = x + w - w * 0.14 - 2 * r;
+    const top = y + h * 0.08;
+    const bot = y + h * 0.92;
+    const cy = y + h / 2;
+    const L = bx1 - bx0;
+    let backX = () => bx0;
+    let extra = null;
+    c.beginPath();
+    if (kind === 'and' || kind === 'nand') {
+      const mx = bx0 + L * 0.42;
+      c.moveTo(bx0, top);
+      c.lineTo(mx, top);
+      c.ellipse(mx, cy, bx1 - mx, (bot - top) / 2, 0, -Math.PI / 2, Math.PI / 2);
+      c.lineTo(bx0, bot);
+      c.closePath();
+    } else if (kind === 'not' || kind === 'buf') {
+      c.moveTo(bx0, top);
+      c.lineTo(bx1, cy);
+      c.lineTo(bx0, bot);
+      c.closePath();
+    } else {
+      const isX = kind === 'xor' || kind === 'xnor';
+      const b0 = bx0 + (isX ? L * 0.12 : 0);
+      const LL = bx1 - b0;
+      const bend = LL * 0.28;
+      c.moveTo(b0, top);
+      c.quadraticCurveTo(b0 + LL * 0.62, top, bx1, cy);
+      c.quadraticCurveTo(b0 + LL * 0.62, bot, b0, bot);
+      c.quadraticCurveTo(b0 + bend, cy, b0, top);
+      c.closePath();
+      // 輸入腳要接到弧形的背上
+      backX = (yy) => {
+        const t = clamp((yy - top) / (bot - top), 0, 1);
+        return bx0 + 2 * t * (1 - t) * bend;
+      };
+      if (isX) {
+        extra = () => {
+          c.beginPath();
+          c.moveTo(bx0, top);
+          c.quadraticCurveTo(bx0 + bend, cy, bx0, bot);
+          c.stroke();
+        };
+      }
+    }
+    body();
+    if (extra) extra();
+    for (let i = 0; i < n; i++) {
+      const yy = y + (h * (i + 1)) / (n + 1);
+      line(x, yy, backX(yy), yy);
+    }
+    if (inv) {
+      c.beginPath();
+      c.arc(bx1 + r, cy, r, 0, Math.PI * 2);
+      body();
+    }
+    line(bx1 + 2 * r, cy, x + w, cy);
+  }
+
+  // ---------- 箭頭的幾何 ----------
+  function endRaw(att, fx, fy, get) {
+    const s = att && get(att.id);
+    if (!s || s.type !== 'shape') return { x: fx, y: fy, s: null, f: false };
+    if (att.f) return { x: s.x + s.w / 2, y: s.y + s.h / 2, s, f: true };
+    return { x: s.x + att.u * s.w, y: s.y + att.v * s.h, s, f: false };
+  }
+
+  // 從圓圈中心朝 (tx, ty) 的方向，找圓周上的點
+  function clipEllipse(s, tx, ty) {
+    const cx = s.x + s.w / 2;
+    const cy = s.y + s.h / 2;
+    const dx = tx - cx;
+    const dy = ty - cy;
+    const t = 1 / Math.sqrt((dx / (s.w / 2)) ** 2 + (dy / (s.h / 2)) ** 2 || 1);
+    return { x: cx + dx * t, y: cy + dy * t };
+  }
+
+  function endDir(pts, atEnd) {
+    const list = atEnd ? pts : pts.slice().reverse();
+    const tip = list[list.length - 1];
+    for (let i = list.length - 2; i >= 0; i--) {
+      if (Math.hypot(tip.x - list[i].x, tip.y - list[i].y) > 0.5) return unit(tip.x - list[i].x, tip.y - list[i].y);
+    }
+    return { x: 1, y: 0 };
+  }
+
+  function arrowGeom(a, get) {
+    const e1 = endRaw(a.a1, a.x1, a.y1, get);
+    const e2 = endRaw(a.a2, a.x2, a.y2, get);
+    if (e1.f && e2.f && e1.s === e2.s) {
+      // 自迴圈：從圓圈上方（或 la 指的方向）繞出去再回來
+      const s = e1.s;
+      const cx = s.x + s.w / 2;
+      const cy = s.y + s.h / 2;
+      const rx = s.w / 2;
+      const ry = s.h / 2;
+      const la = Number.isFinite(a.la) ? a.la : -Math.PI / 2;
+      const P = (ang) => ({ x: cx + rx * Math.cos(ang), y: cy + ry * Math.sin(ang) });
+      const g1 = la - 0.6;
+      const g2 = la + 0.6;
+      const p1 = P(g1);
+      const p2 = P(g2);
+      const out = Math.max(rx, ry) * 1.25 + 16;
+      const c1 = { x: p1.x + Math.cos(g1) * out, y: p1.y + Math.sin(g1) * out };
+      const c2 = { x: p2.x + Math.cos(g2) * out, y: p2.y + Math.sin(g2) * out };
+      const mid = { x: (p1.x + 3 * c1.x + 3 * c2.x + p2.x) / 8, y: (p1.y + 3 * c1.y + 3 * c2.y + p2.y) / 8 };
+      return { kind: 'loop', p1, p2, c1, c2, mid, t1: unit(p1.x - c1.x, p1.y - c1.y), t2: unit(p2.x - c2.x, p2.y - c2.y) };
+    }
+    const b = a.b || 0;
+    if (a.rt === 'elbow') {
+      const horiz = Math.abs(e2.x - e1.x) >= Math.abs(e2.y - e1.y);
+      const p1 = { x: e1.x, y: e1.y };
+      const p2 = { x: e2.x, y: e2.y };
+      let pts;
+      if (horiz) {
+        const xm = (p1.x + p2.x) / 2 + b;
+        pts = [p1, { x: xm, y: p1.y }, { x: xm, y: p2.y }, p2];
+      } else {
+        const ym = (p1.y + p2.y) / 2 + b;
+        pts = [p1, { x: p1.x, y: ym }, { x: p2.x, y: ym }, p2];
+      }
+      if (e1.f) pts[0] = clipEllipse(e1.s, pts[1].x, pts[1].y);
+      if (e2.f) pts[3] = clipEllipse(e2.s, pts[2].x, pts[2].y);
+      const mid = { x: (pts[1].x + pts[2].x) / 2, y: (pts[1].y + pts[2].y) / 2 };
+      return { kind: 'poly', pts, p1: pts[0], p2: pts[3], mid, horiz, t1: endDir(pts, false), t2: endDir(pts, true) };
+    }
+    // 直線或拉彎的曲線（二次曲線，b 是曲線中點離開弦的距離）
+    const len = Math.hypot(e2.x - e1.x, e2.y - e1.y) || 1;
+    const nx = -(e2.y - e1.y) / len;
+    const ny = (e2.x - e1.x) / len;
+    const ctrlOf = (p, q) => ({ x: (p.x + q.x) / 2 + nx * b * 2, y: (p.y + q.y) / 2 + ny * b * 2 });
+    let p1 = { x: e1.x, y: e1.y };
+    let p2 = { x: e2.x, y: e2.y };
+    let ctrl = ctrlOf(p1, p2);
+    if (e1.f) p1 = clipEllipse(e1.s, ctrl.x, ctrl.y);
+    if (e2.f) p2 = clipEllipse(e2.s, ctrl.x, ctrl.y);
+    ctrl = ctrlOf(p1, p2);
+    const mid = { x: (p1.x + 2 * ctrl.x + p2.x) / 4, y: (p1.y + 2 * ctrl.y + p2.y) / 4 };
+    const t2 = b ? unit(p2.x - ctrl.x, p2.y - ctrl.y) : unit(p2.x - p1.x, p2.y - p1.y);
+    const t1 = b ? unit(p1.x - ctrl.x, p1.y - ctrl.y) : unit(p1.x - p2.x, p1.y - p2.y);
+    return { kind: 'quad', p1, p2, ctrl, mid, nx, ny, t1, t2 };
+  }
+
+  function arrowPoints(g) {
+    if (g.kind === 'poly') return g.pts;
+    const out = [];
+    for (let i = 0; i <= 20; i++) {
+      const t = i / 20;
+      const u = 1 - t;
+      if (g.kind === 'quad') {
+        out.push({
+          x: u * u * g.p1.x + 2 * u * t * g.ctrl.x + t * t * g.p2.x,
+          y: u * u * g.p1.y + 2 * u * t * g.ctrl.y + t * t * g.p2.y,
+        });
+      } else {
+        out.push({
+          x: u * u * u * g.p1.x + 3 * u * u * t * g.c1.x + 3 * u * t * t * g.c2.x + t * t * t * g.p2.x,
+          y: u * u * u * g.p1.y + 3 * u * u * t * g.c1.y + 3 * u * t * t * g.c2.y + t * t * t * g.p2.y,
+        });
+      }
+    }
+    return out;
+  }
+
+  function drawArrow(c, a, get, lw = AR_LW) {
+    const g = arrowGeom(a, get);
+    const col = a.c || INK;
+    c.save();
+    c.strokeStyle = col;
+    c.fillStyle = col;
+    c.lineWidth = lw;
+    c.lineJoin = 'round';
+    c.lineCap = 'round';
+    if (a.dash) c.setLineDash([7, 5]);
+    c.beginPath();
+    c.moveTo(g.p1.x, g.p1.y);
+    if (g.kind === 'quad') c.quadraticCurveTo(g.ctrl.x, g.ctrl.y, g.p2.x, g.p2.y);
+    else if (g.kind === 'loop') c.bezierCurveTo(g.c1.x, g.c1.y, g.c2.x, g.c2.y, g.p2.x, g.p2.y);
+    else for (let i = 1; i < g.pts.length; i++) c.lineTo(g.pts[i].x, g.pts[i].y);
+    c.stroke();
+    c.setLineDash([]);
+    const sc = lw / AR_LW;
+    const head = (p, t) => {
+      const L = 11 * sc;
+      const W = 4.5 * sc;
+      c.beginPath();
+      c.moveTo(p.x, p.y);
+      c.lineTo(p.x - t.x * L - t.y * W, p.y - t.y * L + t.x * W);
+      c.lineTo(p.x - t.x * L + t.y * W, p.y - t.y * L - t.x * W);
+      c.closePath();
+      c.fill();
+    };
+    if (a.hd === 'end' || a.hd === 'both') head(g.p2, g.t2);
+    if (a.hd === 'start' || a.hd === 'both') head(g.p1, g.t1);
+    c.restore();
+    if (a.t) drawText(c, a.t.split('\n'), g.mid.x, g.mid.y, col, 13, true);
+  }
+
+  function paintDiagram(c, get, filter, view, extra) {
+    const list = [];
+    for (const it of nb.items) if (it.type !== 'timing' && filter(it)) list.push(get(it.id) || it);
+    for (const it of extra || []) list.push(it);
+    for (const s of list) {
+      if (s.type !== 'shape') continue;
+      if (view && (s.x > view.x1 || s.x + s.w < view.x0 || s.y - 60 > view.y1 || s.y + s.h + 60 < view.y0)) continue;
+      drawShape(c, s);
+    }
+    for (const a of list) if (a.type === 'arrow') drawArrow(c, a, get);
+  }
+
+  // 外框（含文字），給選取、捲動到全部、匯出用
+  function diagramBounds(it, get) {
+    if (it.type === 'shape') {
+      const lab = it.t ? it.t.split('\n').length * labelSize(it) * 1.3 + 6 : 0;
+      const above = it.k === 'mux' || it.k === 'demux' ? lab : 0;
+      const below = SHAPES[it.k].gate ? lab : 0;
+      let x0 = it.x - 4;
+      let x1 = it.x + it.w + 4;
+      if (lab && !SHAPES[it.k].inside) {
+        const lw = measureLabel(it.t, labelSize(it)).w;
+        x0 = Math.min(x0, it.x + it.w / 2 - lw / 2 - 4);
+        x1 = Math.max(x1, it.x + it.w / 2 + lw / 2 + 4);
+      }
+      return { x0, y0: it.y - 4 - above, x1, y1: it.y + it.h + 4 + below };
+    }
+    const g = arrowGeom(it, get);
+    let x0 = Infinity;
+    let y0 = Infinity;
+    let x1 = -Infinity;
+    let y1 = -Infinity;
+    for (const p of arrowPoints(g)) {
+      x0 = Math.min(x0, p.x);
+      y0 = Math.min(y0, p.y);
+      x1 = Math.max(x1, p.x);
+      y1 = Math.max(y1, p.y);
+    }
+    if (it.t) {
+      const m = measureLabel(it.t, 13);
+      x0 = Math.min(x0, g.mid.x - m.w / 2 - 4);
+      x1 = Math.max(x1, g.mid.x + m.w / 2 + 4);
+      y0 = Math.min(y0, g.mid.y - m.h / 2);
+      y1 = Math.max(y1, g.mid.y + m.h / 2);
+    }
+    return { x0: x0 - 8, y0: y0 - 8, x1: x1 + 8, y1: y1 + 8 };
+  }
+
+  // 點到哪個方塊或箭頭；箭頭線細，先找箭頭
+  function hitDiagram(q, get) {
+    const tol = 9 / V().k;
+    for (let i = nb.items.length - 1; i >= 0; i--) {
+      const it = nb.items[i];
+      if (it.type !== 'arrow') continue;
+      const g = arrowGeom(it, get);
+      const pts = arrowPoints(g);
+      for (let j = 1; j < pts.length; j++) {
+        if (distToSeg(q.x, q.y, pts[j - 1].x, pts[j - 1].y, pts[j].x, pts[j].y) <= tol) return it;
+      }
+      if (it.t && Math.hypot(q.x - g.mid.x, q.y - g.mid.y) <= 14 / V().k) return it;
+    }
+    for (let i = nb.items.length - 1; i >= 0; i--) {
+      const it = nb.items[i];
+      if (it.type !== 'shape') continue;
+      const b = diagramBounds(it, get);
+      if (q.x >= b.x0 && q.x <= b.x1 && q.y >= b.y0 && q.y <= b.y1) return it;
+    }
+    return null;
+  }
+
+  // 箭頭端點吸附：狀態圓圈整個黏住、元件吸到最近的接腳、方框吸到最近的邊
+  function snapEnd(q, other) {
+    const k = V().k;
+    const tol = 14 / k;
+    for (let i = nb.items.length - 1; i >= 0; i--) {
+      const s = nb.items[i];
+      if (s.type !== 'shape') continue;
+      if (q.x < s.x - tol || q.x > s.x + s.w + tol || q.y < s.y - tol || q.y > s.y + s.h + tol) continue;
+      const cx = s.x + s.w / 2;
+      const cy = s.y + s.h / 2;
+      if (SHAPES[s.k].bubble) return { att: { id: s.id, f: 1 }, x: cx, y: cy };
+      const pins = pinsOf(s);
+      if (pins.length) {
+        let best = null;
+        let bd = Infinity;
+        for (const p of pins) {
+          const px = s.x + p.u * s.w;
+          const py = s.y + p.v * s.h;
+          const d = Math.hypot(px - q.x, py - q.y);
+          if (d < bd) {
+            bd = d;
+            best = { att: { id: s.id, u: p.u, v: p.v, p: p.p }, x: px, y: py };
+          }
+        }
+        return best;
+      }
+      const poly = s.k === 'diamond'
+        ? [[cx, s.y], [s.x + s.w, cy], [cx, s.y + s.h], [s.x, cy]]
+        : [[s.x, s.y], [s.x + s.w, s.y], [s.x + s.w, s.y + s.h], [s.x, s.y + s.h]];
+      let best = null;
+      let bd = Infinity;
+      for (let j = 0; j < 4; j++) {
+        const [ax, ay] = poly[j];
+        const [bx, by] = poly[(j + 1) % 4];
+        const p = nearestOnSeg(q.x, q.y, ax, ay, bx, by);
+        const d = Math.hypot(p.x - q.x, p.y - q.y);
+        if (d < bd) {
+          bd = d;
+          best = { ...p, j };
+        }
+      }
+      // 跟另一端對齊，畫出水平或垂直的線
+      if (other && s.k !== 'diamond') {
+        const vertEdge = best.j === 1 || best.j === 3;
+        if (vertEdge && other.y > s.y + 2 && other.y < s.y + s.h - 2 && Math.abs(best.y - other.y) < 24 / k) best.y = other.y;
+        if (!vertEdge && other.x > s.x + 2 && other.x < s.x + s.w - 2 && Math.abs(best.x - other.x) < 24 / k) best.x = other.x;
+      }
+      return { att: { id: s.id, u: (best.x - s.x) / s.w, v: (best.y - s.y) / s.h }, x: best.x, y: best.y };
+    }
+    const out = { att: null, x: q.x, y: q.y };
+    if (other) {
+      if (Math.abs(q.y - other.y) < 10 / k) out.y = other.y;
+      else if (Math.abs(q.x - other.x) < 10 / k) out.x = other.x;
+    }
+    return out;
+  }
+
+  // ---------- 選取 ----------
+  function selHandles(o, get) {
+    if (o.type !== 'arrow') {
+      return [[o.x, o.y], [o.x + o.w, o.y], [o.x + o.w, o.y + o.h], [o.x, o.y + o.h]]
+        .map(([x, y], i) => ({ kind: 'corner', i, x, y }));
+    }
+    const g = arrowGeom(o, get);
+    return [
+      { kind: 'end', which: 1, x: g.p1.x, y: g.p1.y },
+      { kind: 'end', which: 2, x: g.p2.x, y: g.p2.y },
+      { kind: 'bend', x: g.mid.x, y: g.mid.y },
+    ];
+  }
+
+  function handleAt(o, q, get) {
+    let best = null;
+    let bd = 18 / V().k;
+    for (const h of selHandles(o, get)) {
+      const d = Math.hypot(h.x - q.x, h.y - q.y);
+      if (d <= bd) {
+        bd = d;
+        best = h;
+      }
+    }
+    return best;
+  }
+
+  function drawSelection(c) {
+    if (!selId || tool() !== 'select') return;
+    const get = getter();
+    const o = get(selId);
+    if (!o || o.type === 'timing') return;
+    const k = V().k;
+    c.save();
+    c.strokeStyle = '#1f6feb';
+    if (o.type !== 'arrow') {
+      c.lineWidth = 1.2 / k;
+      c.setLineDash([5 / k, 4 / k]);
+      c.strokeRect(o.x - 3 / k, o.y - 3 / k, o.w + 6 / k, o.h + 6 / k);
+      c.setLineDash([]);
+    }
+    for (const h of selHandles(o, get)) {
+      c.beginPath();
+      c.arc(h.x, h.y, (h.kind === 'bend' ? 5.5 : 6.5) / k, 0, Math.PI * 2);
+      c.fillStyle = h.kind === 'bend' ? '#1f6feb' : '#ffffff';
+      c.fill();
+      c.lineWidth = 1.6 / k;
+      c.stroke();
+    }
+    c.restore();
+  }
+
+  const selBar = $('#selBar');
+
+  // 選取的東西上方顯示「文字、樣式、複製、刪除」
+  function updateSelBar() {
+    // 套索選取：只有拷貝圖片、複製、刪除
+    const lassoOn = !!lasso && !act && tool() === 'lasso';
+    for (const btn of selBar.querySelectorAll('[data-la]')) if (btn.hidden === lassoOn) btn.hidden = !lassoOn;
+    if (lassoOn) {
+      for (const btn of selBar.querySelectorAll('[data-sa]')) if (!btn.hidden) btn.hidden = true;
+      placeSelBar(lassoBounds(), 8 / V().k);
+      return;
+    }
+    const o = selId && !act && tool() === 'select' ? nb.items.find((x) => x.id === selId) : null;
+    if (!o || o.type === 'timing') {
+      if (!selBar.hidden) selBar.hidden = true;
+      return;
+    }
+    // 圖片沒有文字與樣式；箭頭沒有上下層
+    for (const btn of selBar.querySelectorAll('[data-sa]')) {
+      const sa = btn.dataset.sa;
+      const hide = sa === 'text' || sa === 'style' ? o.type === 'image'
+        : sa === 'front' || sa === 'back' ? o.type === 'arrow' : false;
+      if (btn.hidden !== hide) btn.hidden = hide;
+    }
+    placeSelBar(itemBox(o), 0);
+  }
+
+  // 按鈕列放在外框上方，放不下就放下方
+  function placeSelBar(b, pad) {
+    if (!b) {
+      selBar.hidden = true;
+      return;
+    }
+    b = { x0: b.x0 - pad, y0: b.y0 - pad, x1: b.x1 + pad, y1: b.y1 + pad };
+    const v = V();
+    const sx0 = (b.x0 - v.x) * v.k;
+    const sx1 = (b.x1 - v.x) * v.k;
+    const sy0 = (b.y0 - v.y) * v.k;
+    const sy1 = (b.y1 - v.y) * v.k;
+    selBar.hidden = false;
+    const bw = selBar.offsetWidth;
+    const bh = selBar.offsetHeight;
+    let top = sy0 - bh - 12;
+    if (top < 8) top = sy1 + 12;
+    selBar.style.left = `${clamp((sx0 + sx1) / 2 - bw / 2, 8, Math.max(8, cssW - bw - 8))}px`;
+    selBar.style.top = `${clamp(top, 8, Math.max(8, cssH - bh - 8))}px`;
+  }
+
+  function beginDrag(objs) {
+    const map = new Map(objs.map((o) => [o.id, o]));
+    const hide = new Set(map.keys());
+    for (const it of nb.items) {
+      if (it.type === 'arrow' && ((it.a1 && map.has(it.a1.id)) || (it.a2 && map.has(it.a2.id)))) hide.add(it.id);
+    }
+    drag = { map, hide };
+    baseDirty = true;
+  }
+
+  function replaceItems(list) {
+    const m = new Map(list.map((o) => [o.id, o]));
+    nbCommit({ items: nb.items.map((x) => m.get(x.id) || x) });
+  }
+
+  // 方塊刪掉時，黏在上面的箭頭改成停在原地
+  function detachFrom(a, id, get) {
+    if (a.type !== 'arrow') return a;
+    const h1 = a.a1 && a.a1.id === id;
+    const h2 = a.a2 && a.a2.id === id;
+    if (!h1 && !h2) return a;
+    const g = arrowGeom(a, get);
+    const n = { ...a };
+    if (h1) Object.assign(n, { a1: null, x1: g.p1.x, y1: g.p1.y });
+    if (h2) Object.assign(n, { a2: null, x2: g.p2.x, y2: g.p2.y });
+    return n;
+  }
+
+  function deleteSelected() {
+    const o = nb.items.find((x) => x.id === selId);
+    if (!o || o.type === 'timing') return;
+    const get = getter();
+    let items = nb.items.filter((x) => x.id !== o.id);
+    if (o.type === 'shape') items = items.map((a) => detachFrom(a, o.id, get));
+    selId = null;
+    nbCommit({ items });
+  }
+
+  function duplicateSelected() {
+    const o = nb.items.find((x) => x.id === selId);
+    if (!o || o.type === 'timing') return;
+    let copy;
+    if (o.type !== 'arrow') {
+      copy = { ...o, id: uid(), x: o.x + 24, y: o.y + 24 };
+    } else {
+      const g = arrowGeom(o, getter());
+      copy = { ...o, id: uid(), a1: null, a2: null, x1: g.p1.x + 24, y1: g.p1.y + 24, x2: g.p2.x + 24, y2: g.p2.y + 24 };
+    }
+    nbCommit({ items: nb.items.concat([copy]) });
+    selId = copy.id;
+    scheduleDraw();
+  }
+
+  // 移到最上層／最下層（同一類之間：時序圖與圖片一層，方塊一層）
+  function reorderSelected(where) {
+    const o = nb.items.find((x) => x.id === selId);
+    if (!o) return;
+    const rest = nb.items.filter((x) => x !== o);
+    nbCommit({ items: where === 'front' ? rest.concat([o]) : [o].concat(rest) });
+  }
+
+  function movedCopy(o, dx, dy) {
+    if (o.type === 'arrow') return { ...o, x1: o.x1 + dx, y1: o.y1 + dy, x2: o.x2 + dx, y2: o.y2 + dy };
+    return { ...o, x: Math.round(o.x + dx), y: Math.round(o.y + dy) };
+  }
+
+  // 拖箭頭的一端：吸附到方塊、接腳或狀態圓圈
+  function endMoved(a, which, q, get) {
+    const g = arrowGeom(a, get);
+    const other = which === 1 ? g.p2 : g.p1;
+    const otherAtt = which === 1 ? a.a2 : a.a1;
+    let sn = snapEnd(q, otherAtt && otherAtt.f ? null : other);
+    // 同一個方塊（狀態圓圈以外）兩端不能黏在一起
+    if (sn.att && otherAtt && sn.att.id === otherAtt.id && !sn.att.f) sn = { att: null, x: q.x, y: q.y };
+    if (act) act.snapPt = sn.att ? { x: sn.x, y: sn.y } : null;
+    return which === 1
+      ? { ...a, a1: sn.att, x1: r1(sn.x), y1: r1(sn.y) }
+      : { ...a, a2: sn.att, x2: r1(sn.x), y2: r1(sn.y) };
+  }
+
+  // 拖箭頭中間的藍點：直線拉成弧線、直角線移動中段、自迴圈繞著圓圈轉
+  function bentCopy(a, q, get) {
+    const e1 = endRaw(a.a1, a.x1, a.y1, get);
+    const e2 = endRaw(a.a2, a.x2, a.y2, get);
+    if (e1.f && e2.f && e1.s === e2.s) {
+      const s = e1.s;
+      return { ...a, la: Math.atan2((q.y - s.y - s.h / 2) / (s.h / 2), (q.x - s.x - s.w / 2) / (s.w / 2)) };
+    }
+    if (a.rt === 'elbow') {
+      const horiz = Math.abs(e2.x - e1.x) >= Math.abs(e2.y - e1.y);
+      return { ...a, b: Math.round(horiz ? q.x - (e1.x + e2.x) / 2 : q.y - (e1.y + e2.y) / 2) };
+    }
+    // 端點黏在狀態圓圈上時，拉彎會讓端點沿著圓周移動，所以多修正幾次，讓藍點停在手指下
+    let b = 0;
+    for (let i = 0; i < 5; i++) {
+      const g = arrowGeom({ ...a, b }, get);
+      b += (q.x - g.mid.x) * g.nx + (q.y - g.mid.y) * g.ny;
+    }
+    if (Math.abs(b) < 6 / V().k) b = 0;   // 靠近中線就拉直
+    return { ...a, b: Math.round(b) };
+  }
+
+  // 拖一個角改大小，對角不動；圖片維持長寬比
+  function resizedCopy(o, corner, q) {
+    const left = corner === 0 || corner === 3;
+    const top = corner === 0 || corner === 1;
+    const ax = left ? o.x + o.w : o.x;
+    const ay = top ? o.y + o.h : o.y;
+    let w = Math.max(12, left ? ax - q.x : q.x - ax);
+    let h = Math.max(12, top ? ay - q.y : q.y - ay);
+    if (o.type === 'image') {
+      const f = Math.max(w / o.w, h / o.h);
+      w = o.w * f;
+      h = o.h * f;
+    }
+    w = Math.max(8, Math.round(w));
+    h = Math.max(8, Math.round(h));
+    return { ...o, x: left ? ax - w : ax, y: top ? ay - h : ay, w, h };
+  }
+
+  // 改了輸入數之後，黏在接腳上的箭頭跟著換到同名（或最近）的接腳
+  function remapPins(s, items) {
+    const pins = pinsOf(s);
+    if (!pins.length) return items;
+    return items.map((a) => {
+      if (a.type !== 'arrow') return a;
+      let n = a;
+      for (const key of ['a1', 'a2']) {
+        const at = n[key];
+        if (!at || at.id !== s.id || at.f) continue;
+        let p = at.p && pins.find((q) => q.p === at.p);
+        if (!p) {
+          let bd = Infinity;
+          for (const q of pins) {
+            const d = Math.hypot(q.u - at.u, q.v - at.v);
+            if (d < bd) {
+              bd = d;
+              p = q;
+            }
+          }
+        }
+        n = { ...n, [key]: { id: s.id, u: p.u, v: p.v, p: p.p } };
+      }
+      return n;
+    });
+  }
+
+  // 文字放不下時把方框撐大（只放大，不縮小）
+  function fitLabel(s) {
+    if (s.k === 'sticky') {
+      // 寬度不變，字太多就往下長
+      const size = labelSize(s);
+      const n = wrapLines(s.t || '', s.w - STICKY_PAD * 2, size).length;
+      s.h = Math.round(Math.max(s.h, n * size * 1.3 + STICKY_PAD * 2));
+      return;
+    }
+    if (s.k === 'text') {
+      const m = measureLabel(s.t || '（文字）', labelSize(s));
+      s.w = Math.round(Math.max(40, m.w + 16));
+      s.h = Math.round(Math.max(28, m.h + 10));
+      return;
+    }
+    if (!s.t) return;
+    const m = measureLabel(s.t, labelSize(s));
+    if (s.k === 'rect' || s.k === 'round') {
+      s.w = Math.round(Math.max(s.w, m.w + 24));
+      s.h = Math.round(Math.max(s.h, m.h + 16));
+    } else if (s.k === 'state') {
+      s.w = Math.round(Math.max(s.w, m.w + 30));
+    } else if (s.k === 'diamond') {
+      s.w = Math.round(Math.max(s.w, m.w * 2 + 16));
+    }
+  }
+
+  function openLabelDialog(id, opt = {}) {
+    const o = nb.items.find((x) => x.id === id);
+    if (!o || o.type === 'timing' || o.type === 'image') return;
+    const what = o.type === 'arrow' ? '箭頭' : SHAPES[o.k].name;
+    openDialog({
+      title: `${what}的文字`,
+      html: `<textarea id="lblText" class="short mono" rows="3" placeholder="例如 axi_rs、IDLE、valid && ready"
+          autocapitalize="off" autocorrect="off" spellcheck="false">${esc(o.t || '')}</textarea>
+        <div class="muted small">Enter 完成，Shift＋Enter 換行。${o.type === 'arrow' ? '狀態機的轉移條件、訊號名稱寫在這裡。' : ''}</div>`,
+      focus: '#lblText',
+      // 剛插入的文字方塊沒打字就關掉：當作沒插入
+      onClose: () => {
+        if (!opt.dropIfEmpty) return;
+        const cur = nb.items.find((x) => x.id === id);
+        if (cur && !cur.t && nbHistory.length) {
+          nbUndo();
+          nbFuture.pop();
+          selId = null;
+          renderRail();
+        }
+      },
+      actions: [
+        { label: '取消' },
+        {
+          label: '確定',
+          primary: true,
+          cls: 'primary',
+          run: (root) => {
+            const cur = nb.items.find((x) => x.id === id);
+            if (!cur) return;
+            const t = root.querySelector('#lblText').value.replace(/\s+$/, '');
+            if (t === (cur.t || '')) return;
+            // 文字方塊的字清空了，就把方塊刪掉
+            if (cur.type === 'shape' && cur.k === 'text' && !t.trim()) {
+              const get = getter();
+              selId = null;
+              nbCommit({ items: nb.items.filter((x) => x.id !== id).map((a) => detachFrom(a, id, get)) });
+              return;
+            }
+            const n = { ...cur, t };
+            if (n.type === 'shape') fitLabel(n);
+            replaceItems([n]);
+          },
+        },
+      ],
+    });
+  }
+
+  function openStyleDialog(id) {
+    const o = nb.items.find((x) => x.id === id);
+    if (!o || o.type === 'timing') return;
+    const palette = o.k === 'sticky' ? STICKY_COLORS : COLORS;
+    let color = o.c || palette[0];
+    let straighten = false;
+    const swatches = palette.map((c) => `<button type="button" class="sw${c === color ? ' on' : ''}" ` +
+      `data-color="${c}" style="background:${c}" aria-label="顏色 ${c}"></button>`).join('');
+    let html = `<div class="field"><label>顏色</label><div class="swatches">${swatches}</div></div>`;
+    if (o.type === 'shape') {
+      if (MULTI_IN.includes(o.k)) {
+        html += '<div class="field"><label for="stN">輸入數</label><select id="stN">' +
+          '<option value="2">2</option><option value="3">3</option><option value="4">4</option></select></div>';
+      } else if (o.k === 'mux' || o.k === 'demux') {
+        html += `<div class="field"><label for="stN">${o.k === 'mux' ? '輸入數' : '輸出數'}</label><select id="stN">` +
+          '<option value="2">2</option><option value="4">4</option></select></div>';
+      } else if (o.k === 'dff') {
+        html += '<div class="field"><label>接腳</label><div class="btn-row">' +
+          `<label class="check"><input id="stQn" type="checkbox"${o.qn ? ' checked' : ''}> Q̅ 輸出</label>` +
+          `<label class="check"><input id="stRst" type="checkbox"${o.rst ? ' checked' : ''}> 重置 RST</label></div></div>`;
+      } else if (o.k === 'state') {
+        html += '<div class="field"><label>外觀</label>' +
+          `<label class="check"><input id="stDbl" type="checkbox"${o.dbl ? ' checked' : ''}> 雙圈</label></div>`;
+      }
+    } else {
+      html += `<div class="field"><label for="stHd">箭頭</label><select id="stHd">
+          <option value="end">單向 →</option><option value="start">反向 ←</option>
+          <option value="both">雙向 ↔</option><option value="none">無箭頭（連線）</option></select></div>
+        <div class="field"><label for="stRt">線形</label><select id="stRt">
+          <option value="line">直線（可拉彎）</option><option value="elbow">直角</option></select></div>
+        <div class="field"><label>其他</label><div class="btn-row">
+          <label class="check"><input id="stDash" type="checkbox"${o.dash ? ' checked' : ''}> 虛線</label>
+          <button type="button" data-act="straight">拉直</button></div></div>`;
+    }
+    openDialog({
+      title: o.type === 'arrow' ? '箭頭樣式' : `${SHAPES[o.k].name}樣式`,
+      html,
+      init: (root) => {
+        const nSel = root.querySelector('#stN');
+        if (nSel) nSel.value = String(o.n || 2);
+        if (o.type === 'arrow') {
+          root.querySelector('#stHd').value = o.hd || 'end';
+          root.querySelector('#stRt').value = o.rt || 'line';
+          root.querySelector('[data-act="straight"]').addEventListener('click', (e) => {
+            straighten = true;
+            e.currentTarget.classList.add('on');
+          });
+        }
+        root.querySelectorAll('[data-color]').forEach((b) => b.addEventListener('click', () => {
+          color = b.dataset.color;
+          root.querySelectorAll('[data-color]').forEach((x) => x.classList.toggle('on', x === b));
+        }));
+      },
+      actions: [
+        { label: '取消' },
+        {
+          label: '套用',
+          primary: true,
+          cls: 'primary',
+          run: (root) => {
+            const cur = nb.items.find((x) => x.id === id);
+            if (!cur) return;
+            const n = { ...cur, c: color };
+            const val = (sel) => root.querySelector(sel);
+            if (cur.type === 'shape') {
+              if (val('#stN')) n.n = Number(val('#stN').value);
+              if ((n.k === 'mux' || n.k === 'demux') && n.n === 4 && n.h < 150) n.h = 156;
+              if (val('#stQn')) n.qn = val('#stQn').checked ? 1 : 0;
+              if (val('#stRst')) n.rst = val('#stRst').checked ? 1 : 0;
+              if (val('#stDbl')) n.dbl = val('#stDbl').checked ? 1 : 0;
+              const items = nb.items.map((x) => (x.id === id ? n : x));
+              nbCommit({ items: remapPins(n, items) });
+            } else {
+              n.hd = val('#stHd').value;
+              n.rt = val('#stRt').value;
+              n.dash = val('#stDash').checked ? 1 : 0;
+              if (straighten || n.rt !== cur.rt) n.b = 0;
+              replaceItems([n]);
+            }
+          },
+        },
+      ],
+    });
+  }
+
+  selBar.addEventListener('click', (e) => {
+    const l = e.target.closest('[data-la]');
+    if (l && lasso) {
+      const la = l.dataset.la;
+      if (la === 'copy') copyPageImage(lasso);
+      else if (la === 'dup') duplicateLasso();
+      else if (la === 'del') deleteLasso();
+      return;
+    }
+    const b = e.target.closest('[data-sa]');
+    if (!b || !selId) return;
+    const sa = b.dataset.sa;
+    if (sa === 'text') openLabelDialog(selId);
+    else if (sa === 'style') openStyleDialog(selId);
+    else if (sa === 'dup') duplicateSelected();
+    else if (sa === 'front' || sa === 'back') reorderSelected(sa);
+    else if (sa === 'del') deleteSelected();
+  });
+
+  function insertShape(kind, opt = {}) {
+    const S = SHAPES[kind];
+    const s = {
+      id: uid(), type: 'shape', k: kind, x: 0, y: 0, w: S.w, h: S.h, c: kind === 'sticky' ? STICKY_COLORS[0] : INK,
+      t: '', n: 2, dbl: 0, qn: 0, rst: 0, ...opt,
+    };
+    if ((kind === 'mux' || kind === 'demux') && s.n === 4) s.h = 156;
+    const v = V();
+    s.x = Math.round(v.x + cssW / v.k / 2 - s.w / 2);
+    s.y = Math.round(v.y + cssH / v.k / 2 - s.h / 2);
+    // 連續插入時錯開，不要疊在別的方塊上（大小不同也算）
+    const overlap = (it) => {
+      const w = Math.min(it.x + it.w, s.x + s.w) - Math.max(it.x, s.x);
+      const h = Math.min(it.y + it.h, s.y + s.h) - Math.max(it.y, s.y);
+      return w > 0 && h > 0 && w * h > 0.2 * Math.min(it.w * it.h, s.w * s.h);
+    };
+    for (let i = 0; i < 40 && nb.items.some((it) => it.type === 'shape' && overlap(it)); i++) {
+      s.x += 28;
+      s.y += 28;
+    }
+    nbCommit({ items: nb.items.concat([s]) });
+    setMode('select');
+    selId = s.id;
+    scheduleDraw();
+    if (kind === 'text') openLabelDialog(s.id, { dropIfEmpty: true });
+    else if (kind === 'sticky') openLabelDialog(s.id);
+    else flash(`已加入${S.name}：拖曳移動、拖四角縮放，再點一下可以打字。要連起來，按右下角的連線圖示。`, 5000);
+  }
+
+  // 新箭頭；兩個狀態之間已經有反方向的箭頭時，兩條都拉彎，避免疊在一起
+  function commitNewArrow(n) {
+    let items = nb.items;
+    if (n.a1 && n.a2 && n.a1.f && n.a2.f && n.a1.id !== n.a2.id && n.rt === 'line') {
+      const opp = items.find((x) => x.type === 'arrow' && x.a1 && x.a2 && x.a1.id === n.a2.id &&
+        x.a2.id === n.a1.id && !x.b && x.rt === 'line');
+      if (opp) {
+        n = { ...n, b: 20 };
+        items = items.map((x) => (x === opp ? { ...x, b: 20 } : x));
+      }
+    }
+    nbCommit({ items: items.concat([n]) });
+  }
+
+  // 形狀圖庫（從頂部工具列打開）
+  function openShapeGallery(anchor) {
+    showPop(anchor, (root) => {
+      root.classList.add('gallery');
+      for (const [title, list] of GALLERY) {
+        const h = document.createElement('div');
+        h.className = 'gal-title';
+        h.textContent = title;
+        root.append(h);
+        const grid = document.createElement('div');
+        grid.className = 'gal-grid';
+        for (const g of list) {
+          const b = document.createElement('button');
+          b.type = 'button';
+          const cv = document.createElement('canvas');
+          const sp = document.createElement('span');
+          sp.textContent = g.label || SHAPES[g.k].name;
+          b.append(cv, sp);
+          b.addEventListener('click', () => {
+            closePop();
+            if (g.arrow) {
+              ui.arrowHd = g.arrow;
+              ui.arrowRt = g.rt || 'line';
+              saveUI();
+              setMode('arrow');
+              flash(notebookHint(), 5000);
+            } else {
+              insertShape(g.k, g.o);
+            }
+          });
+          grid.append(b);
+          drawPreview(cv, g);
+        }
+        root.append(grid);
+      }
+    });
+  }
+
+  function drawPreview(cv, g) {
+    const W = 64;
+    const H = 42;
+    const r = window.devicePixelRatio || 1;
+    cv.width = W * r;
+    cv.height = H * r;
+    cv.style.width = `${W}px`;
+    cv.style.height = `${H}px`;
+    const c = cv.getContext('2d');
+    c.scale(r, r);
+    const ink = '#f2f2f7';
+    if (g.arrow) {
+      const a = { type: 'arrow', a1: null, a2: null, x1: 8, y1: g.rt ? 34 : 32, x2: 56, y2: g.rt ? 8 : 10,
+        c: ink, hd: g.arrow, rt: g.rt || 'line', b: 0, t: '' };
+      drawArrow(c, a, () => null, 1.6);
+      return;
+    }
+    if (g.k === 'text') {
+      drawText(c, ['Aa'], W / 2, H / 2, ink, 18, false);
+      return;
+    }
+    const S = SHAPES[g.k];
+    const s = { type: 'shape', k: g.k, x: 0, y: 0, w: S.w, h: S.h, c: ink, t: '', n: 2, dbl: 0, ...(g.o || {}) };
+    if ((g.k === 'mux' || g.k === 'demux') && s.n === 4) s.h = 156;
+    const f = Math.min((W - 8) / s.w, (H - 6) / s.h);
+    c.translate((W - s.w * f) / 2, (H - s.h * f) / 2);
+    c.scale(f, f);
+    drawShape(c, s, 1.3 / f, '#2c2c2e');
+  }
+
+  // 方塊與連線轉成文字，貼給 Claude 比截圖精準
+  function kindDesc(s) {
+    if (MULTI_IN.includes(s.k)) return `${SHAPES[s.k].name}${s.n > 2 ? s.n : ''}`;
+    if (s.k === 'mux') return `MUX ${s.n || 2}:1`;
+    if (s.k === 'demux') return `DEMUX 1:${s.n || 2}`;
+    if (s.k === 'dff') return `DFF${s.qn ? '，含 Q̅' : ''}${s.rst ? '，含 RST' : ''}`;
+    if (s.k === 'state') return s.dbl ? '狀態（雙圈）' : '狀態';
+    return SHAPES[s.k].name;
+  }
+
+  function diagramText() {
+    const all = nb.items.filter((x) => x.type === 'shape').sort((a, b) => (a.y - b.y) || (a.x - b.x));
+    const shapes = all.filter((x) => x.k !== 'text');
+    const notes = all.filter((x) => x.k === 'text' && x.t);
+    const arrows = nb.items.filter((x) => x.type === 'arrow');
+    if (!shapes.length && !arrows.length && !notes.length) return '';
+    const names = new Map();
+    const count = {};
+    for (const s of all) {
+      count[s.k] = (count[s.k] || 0) + 1;
+      names.set(s.id, s.t ? s.t.replace(/\n/g, ' ') : `${SHAPES[s.k].name}#${count[s.k]}`);
+    }
+    const end = (att) => (att && names.has(att.id) ? names.get(att.id) + (att.p ? `.${att.p}` : '') : '（空白處）');
+    const sym = { end: '→', start: '←', both: '↔', none: '—' };
+    const out = [];
+    const section = (t) => {
+      if (out.length) out.push('');
+      out.push(t);
+    };
+    if (nb.title) out.push(`# ${nb.title}`);
+    if (shapes.length) {
+      section('方塊與元件（由上到下、由左到右）：');
+      for (const s of shapes) out.push(`- [${kindDesc(s)}] ${names.get(s.id)}`);
+    }
+    if (arrows.length) {
+      section('連線（箭頭方向照圖上畫的）：');
+      for (const a of arrows) {
+        const loop = a.a1 && a.a2 && a.a1.f && a.a2.f && a.a1.id === a.a2.id;
+        out.push(`- ${end(a.a1)} ${sym[a.hd] || '→'} ${end(a.a2)}${loop ? '（自迴圈）' : ''}` +
+          `${a.t ? `：${a.t.replace(/\n/g, ' ')}` : ''}${a.dash ? '（虛線）' : ''}`);
+      }
+    }
+    if (notes.length) {
+      section('文字標註：');
+      for (const s of notes) out.push(`- ${s.t.replace(/\n/g, ' ')}`);
+    }
+    const timing = nb.items.filter((x) => x.type === 'timing').length;
+    if (timing) section(`另有 ${timing} 張時序圖；在時序圖編輯器按「複製文字」可以取得 WaveDrom。`);
+    if (nb.items.some((x) => x.type === 'image')) section('另有匯入的圖片，文字裡看不到；需要時請一起附上「拷貝整頁圖片」。');
+    if (nb.strokes.length) section('另有手寫筆跡，文字裡看不到；需要時請一起附上「拷貝整頁圖片」。');
+    return out.join('\n');
+  }
+
+  async function copyText(text, okMsg, title) {
+    try {
+      await navigator.clipboard.writeText(text);
+      flash(okMsg);
+    } catch {
+      openDialog({
+        title,
+        html: '<div class="muted small">自動複製失敗，請全選後手動複製。</div>' +
+          `<textarea class="mono" readonly>${esc(text)}</textarea>`,
+        actions: [{ label: '關閉', primary: true, cls: 'primary' }],
+        focus: 'textarea',
+      });
+    }
+  }
+
+  function copyDiagramText() {
+    const text = diagramText();
+    if (!text) {
+      flash('筆記裡還沒有方塊或箭頭。');
+      return;
+    }
+    copyText(text, '已複製方塊與連線的文字，可以直接貼給 Claude。', '方塊與連線');
+  }
+
+  // =====================================================================
+  //  筆記：匯入圖片
+  //   圖片以 data URL 存在筆記裡（筆記檔也就自帶圖片）。瀏覽器的儲存空間有限，
+  //   所以點陣圖的長邊縮到 MAX_IMG_SIDE 以內；SVG 不大就保留原樣，放大也清楚。
+  // =====================================================================
+  const MAX_IMG_SIDE = 1600;
+  const imageInput = $('#imageInput');
+  const dropHint = $('#dropHint');
+
+  const readAs = (blob, how) => new Promise((res, rej) => {
+    const r = new FileReader();
+    r.onload = () => res(r.result);
+    r.onerror = () => rej(new Error('讀不到這個檔案'));
+    if (how === 'text') r.readAsText(blob);
+    else r.readAsDataURL(blob);
+  });
+
+  const loadImg = (src) => new Promise((res, rej) => {
+    const img = new Image();
+    img.onload = () => res(img);
+    img.onerror = () => rej(new Error('瀏覽器打不開這張圖片'));
+    img.src = src;
+  });
+
+  // SVG 沒寫 width／height 時，瀏覽器不知道它原本多大；從 viewBox 補上
+  function svgWithSize(text) {
+    const m = text.match(/<svg\b[^>]*>/i);
+    if (!m) throw new Error('不是有效的 SVG');
+    const tag = m[0];
+    const attr = (n) => {
+      const r = tag.match(new RegExp(`\\s${n}\\s*=\\s*["']([^"']*)["']`, 'i'));
+      return r ? r[1] : '';
+    };
+    const vb = attr('viewBox').trim().split(/[\s,]+/).map(Number);
+    let w = parseFloat(attr('width'));
+    let h = parseFloat(attr('height'));
+    const pct = /%/.test(attr('width') + attr('height'));
+    if ((!(w > 0) || !(h > 0) || pct) && vb.length === 4 && vb[2] > 0 && vb[3] > 0) {
+      w = vb[2];
+      h = vb[3];
+      const t2 = tag.replace(/\s(width|height)\s*=\s*["'][^"']*["']/gi, '').replace(/^<svg\b/i, `<svg width="${w}" height="${h}"`);
+      text = text.replace(tag, t2);
+    }
+    if (!(w > 0 && h > 0)) {
+      w = 800;
+      h = 600;
+    }
+    return { text, w, h };
+  }
+
+  async function prepareImage(blob) {
+    const type = blob.type || '';
+    if (type === 'image/svg+xml' || /\.svg$/i.test(blob.name || '')) {
+      const sv = svgWithSize(await readAs(blob, 'text'));
+      const src = svgURL(sv.text);
+      const img = await loadImg(src);
+      if (src.length <= 600e3) return { src, w: sv.w, h: sv.h };
+      return rasterize(img, sv.w, sv.h);   // 太大的 SVG 改存成點陣圖
+    }
+    if (!type.startsWith('image/')) throw new Error('不是圖片檔');
+    const src0 = await readAs(blob, 'url');
+    const img = await loadImg(src0);
+    const w = img.naturalWidth;
+    const h = img.naturalHeight;
+    if (!w || !h) throw new Error('讀不到圖片大小');
+    if (Math.max(w, h) <= MAX_IMG_SIDE && blob.size <= 450e3 && IMG_SRC.test(src0)) return { src: src0, w, h };
+    return rasterize(img, w, h);
+  }
+
+  // 縮小後重新存檔：先試 PNG（線條圖清楚），太大就改 JPEG（照片）
+  function rasterize(img, w, h) {
+    const s = Math.min(1, MAX_IMG_SIDE / Math.max(w, h));
+    const cw = Math.max(1, Math.round(w * s));
+    const ch = Math.max(1, Math.round(h * s));
+    const c = document.createElement('canvas');
+    c.width = cw;
+    c.height = ch;
+    const g = c.getContext('2d');
+    g.drawImage(img, 0, 0, cw, ch);
+    let src = c.toDataURL('image/png');
+    if (src.length > 900e3) {
+      g.globalCompositeOperation = 'destination-over';
+      g.fillStyle = '#ffffff';
+      g.fillRect(0, 0, cw, ch);
+      src = c.toDataURL('image/jpeg', 0.85);
+    }
+    return { src, w: cw, h: ch };
+  }
+
+  // 放到畫面中央（或放開滑鼠的位置），太大就縮到畫面裝得下
+  function placeImages(list, at) {
+    const v = V();
+    const maxW = (cssW / v.k) * 0.8;
+    const maxH = (cssH / v.k) * 0.7;
+    let cx = at ? at.x : v.x + cssW / v.k / 2;
+    let cy = at ? at.y : v.y + cssH / v.k / 2;
+    const added = [];
+    for (const im of list) {
+      const f = Math.min(1, maxW / im.w, maxH / im.h);
+      const w = Math.max(4, Math.round(im.w * f));
+      const h = Math.max(4, Math.round(im.h * f));
+      let x = Math.round(cx - w / 2);
+      let y = Math.round(cy - h / 2);
+      if (!at) {
+        // 從畫面中央開始，跟既有的東西重疊就往下挪到空位
+        x = Math.round(Math.max(v.x + 20 / v.k, x));
+        y = Math.round(Math.max(v.y + 20 / v.k, y));
+        const all = nb.items.concat(added);
+        for (let guard = 0; guard < 200; guard++) {
+          const hit = all.find((it) => {
+            const ib = itemBox(it);
+            return x < ib.x1 && x + w > ib.x0 && y < ib.y1 && y + h > ib.y0;
+          });
+          if (!hit) break;
+          y = Math.round(itemBox(hit).y1 + 24);
+        }
+      }
+      while (nb.items.concat(added).some((it) => it.type === 'image' && Math.abs(it.x - x) < 6 && Math.abs(it.y - y) < 6)) {
+        x += 28;
+        y += 28;
+      }
+      added.push({ id: uid(), type: 'image', x, y, w, h, src: im.src });
+      cx += 28;
+      cy += 28;
+    }
+    nbCommit({ items: nb.items.concat(added) });
+    setMode('select');
+    selId = added[added.length - 1].id;
+    // 新圖片若在畫面外，捲過去讓它看得到
+    const last = added[added.length - 1];
+    if (last.y + last.h > v.y + cssH / v.k) {
+      v.y = Math.min(last.y + last.h + 20 / v.k - cssH / v.k, last.y - 60 / v.k);
+      viewChanged();
+      saveUISoon();
+    }
+    scheduleDraw();
+    flash(`已加入${added.length > 1 ? ` ${added.length} 張` : ''}圖片。拖曳移動、拖四角縮放；要在圖上畫，點上方的筆圖示。`, 7000);
+  }
+
+  async function importImageFiles(files, at) {
+    const list = [];
+    for (const f of files) {
+      try {
+        list.push(await prepareImage(f));
+      } catch (err) {
+        alert(`${f.name ? `${f.name}：` : ''}${err && err.message ? err.message : err}`);
+      }
+    }
+    if (list.length) placeImages(list, at);
+  }
+
+  async function pasteImageFromClipboard() {
+    try {
+      for (const ci of await navigator.clipboard.read()) {
+        const type = ci.types.find((t) => t.startsWith('image/'));
+        if (type) {
+          await importImageFiles([await ci.getType(type)]);
+          return;
+        }
+      }
+      flash('剪貼簿裡沒有圖片。', 4000);
+    } catch {
+      flash('讀不到剪貼簿。請改用「從照片或檔案選擇」，或按 ⌘V／Ctrl＋V 貼上。', 6000);
+    }
+  }
+
+  function openImageMenu(anchor) {
+    const items = [{ label: '從照片或檔案選擇', run: () => imageInput.click() }];
+    if (navigator.clipboard && navigator.clipboard.read) items.push({ label: '貼上剪貼簿裡的圖片', run: pasteImageFromClipboard });
+    openPop(anchor, items, '也可以直接把圖片拖進筆記（iPad 分割畫面時，可以從 Claude App 拖過來），或按 ⌘V／Ctrl＋V 貼上。');
+  }
+
+  imageInput.addEventListener('change', () => {
+    const files = [...imageInput.files];
+    imageInput.value = '';
+    if (files.length) importImageFiles(files);
+  });
+
+  document.addEventListener('paste', (e) => {
+    if (isEditing() || dlg.open) return;
+    if (e.target && e.target.matches && e.target.matches('input, textarea, select')) return;
+    const files = [...((e.clipboardData && e.clipboardData.items) || [])]
+      .filter((i) => i.kind === 'file' && i.type.startsWith('image/'))
+      .map((i) => i.getAsFile())
+      .filter(Boolean);
+    if (!files.length) return;
+    e.preventDefault();
+    importImageFiles(files);
+  });
+
+  const hasFiles = (e) => e.dataTransfer && [...e.dataTransfer.types].includes('Files');
+  stage.addEventListener('dragover', (e) => {
+    if (isEditing() || !hasFiles(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+    dropHint.hidden = false;
+  });
+  stage.addEventListener('dragleave', (e) => {
+    if (!e.relatedTarget || !stage.contains(e.relatedTarget)) dropHint.hidden = true;
+  });
+  stage.addEventListener('drop', (e) => {
+    dropHint.hidden = true;
+    if (isEditing() || !hasFiles(e)) return;
+    e.preventDefault();
+    const files = [...e.dataTransfer.files].filter((f) => f.type.startsWith('image/') || /\.svg$/i.test(f.name));
+    if (!files.length) {
+      flash('只能拖圖片檔進來（PNG、JPEG、SVG 等）。', 5000);
+      return;
+    }
+    importImageFiles(files, toPage(e.clientX, e.clientY));
+  });
+
+  // =====================================================================
+  //  筆記：套索（照無邊記：圈住手寫就選起來，可以移動、複製、刪除、改顏色）
+  // =====================================================================
+  // 選起來的東西：strokes 是筆畫物件，ids 是方塊、箭頭、時序圖、圖片的 id
+  let lasso = null;
+
+  function pointInPoly(x, y, pts) {
+    let inside = false;
+    for (let i = 0, j = pts.length - 2; i < pts.length; j = i, i += 2) {
+      const xi = pts[i];
+      const yi = pts[i + 1];
+      const xj = pts[j];
+      const yj = pts[j + 1];
+      if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+    }
+    return inside;
+  }
+
+  // 圈完：筆畫有一半以上的點在圈內就算；方塊、時序圖、圖片要整個圈進去才算，
+  // 避免圈時序圖上的手寫註記時，連時序圖一起選到。箭頭看兩端。
+  function selectLasso(pts) {
+    lasso = null;
+    if (pts.length < 6) return;
+    const strokes = new Set();
+    for (const s of nb.strokes) {
+      const p = s.p;
+      const n = p.length / 3;
+      const step = Math.max(1, Math.floor(n / 40));
+      let hit = 0;
+      let all = 0;
+      for (let i = 0; i < n; i += step) {
+        all++;
+        if (pointInPoly(p[i * 3], p[i * 3 + 1], pts)) hit++;
+      }
+      if (hit && hit * 2 >= all) strokes.add(s);
+    }
+    const ids = new Set();
+    const get = getter();
+    for (const it of nb.items) {
+      if (it.type === 'arrow') {
+        const g = arrowGeom(it, get);
+        if (pointInPoly(g.p1.x, g.p1.y, pts) && pointInPoly(g.p2.x, g.p2.y, pts)) ids.add(it.id);
+      } else {
+        const b = itemBox(it, get);
+        if ([[b.x0, b.y0], [b.x1, b.y0], [b.x1, b.y1], [b.x0, b.y1]].every(([x, y]) => pointInPoly(x, y, pts))) ids.add(it.id);
+      }
+    }
+    if (strokes.size || ids.size) lasso = { strokes, ids };
+  }
+
+  // 選取範圍的外框；拖曳中加上位移
+  function lassoBounds() {
+    if (!lasso) return null;
+    let b = null;
+    const add = (x0, y0, x1, y1) => {
+      if (!b) b = { x0, y0, x1, y1 };
+      else b = { x0: Math.min(b.x0, x0), y0: Math.min(b.y0, y0), x1: Math.max(b.x1, x1), y1: Math.max(b.y1, y1) };
+    };
+    for (const s of lasso.strokes) {
+      const sb = strokeBounds(s);
+      add(sb.x0, sb.y0, sb.x1, sb.y1);
+    }
+    const get = getter();
+    for (const it of nb.items) {
+      if (!lasso.ids.has(it.id)) continue;
+      const ib = itemBox(it, get);
+      add(ib.x0, ib.y0, ib.x1, ib.y1);
+    }
+    if (b && act && act.kind === 'lmove') {
+      b = { x0: b.x0 + act.dx, y0: b.y0 + act.dy, x1: b.x1 + act.dx, y1: b.y1 + act.dy };
+    }
+    return b;
+  }
+
+  function lassoHit(q) {
+    const b = lassoBounds();
+    if (!b) return false;
+    const pad = 10 / V().k;
+    return q.x >= b.x0 - pad && q.x <= b.x1 + pad && q.y >= b.y0 - pad && q.y <= b.y1 + pad;
+  }
+
+  const shiftStroke = (s, dx, dy) => ({
+    ...s, p: s.p.map((v, i) => (i % 3 === 0 ? r1(v + dx) : i % 3 === 1 ? r1(v + dy) : v)),
+  });
+
+  // 移動後的副本；時序圖沿用原本畫好的圖，不用每一格重畫
+  function shiftItem(o, dx, dy) {
+    const n = movedCopy(o, dx, dy);
+    if (o.type === 'timing') {
+      const cached = itemImgs.get(o);
+      if (cached) itemImgs.set(n, cached);
+    }
+    return n;
+  }
+
+  function lassoItems() {
+    return lasso ? nb.items.filter((it) => lasso.ids.has(it.id)) : [];
+  }
+
+  function commitLassoMove(dx, dy) {
+    const moved = new Set();
+    const strokes = nb.strokes.map((s) => {
+      if (!lasso.strokes.has(s)) return s;
+      const n = shiftStroke(s, dx, dy);
+      moved.add(n);
+      return n;
+    });
+    const items = nb.items.map((it) => (lasso.ids.has(it.id) ? shiftItem(it, dx, dy) : it));
+    const ids = lasso.ids;
+    nbCommit({ strokes, items });
+    lasso = { strokes: moved, ids };
+  }
+
+  function deleteLasso() {
+    if (!lasso) return;
+    const get = getter();
+    let items = nb.items.filter((it) => !lasso.ids.has(it.id));
+    for (const id of lasso.ids) items = items.map((a) => detachFrom(a, id, get));
+    const strokes = nb.strokes.filter((s) => !lasso.strokes.has(s));
+    lasso = null;
+    nbCommit({ strokes, items });
+  }
+
+  // 複製一份放在右下方，選取改到副本上；副本之間的箭頭照樣黏著
+  function duplicateLasso() {
+    if (!lasso) return;
+    const D = 24;
+    const get = getter();
+    const idMap = new Map();
+    for (const id of lasso.ids) idMap.set(id, uid());
+    const copies = [];
+    for (const it of nb.items) {
+      if (!lasso.ids.has(it.id)) continue;
+      if (it.type === 'arrow') {
+        const g = arrowGeom(it, get);
+        const n = { ...it, id: idMap.get(it.id) };
+        if (it.a1 && idMap.has(it.a1.id)) n.a1 = { ...it.a1, id: idMap.get(it.a1.id) };
+        else Object.assign(n, { a1: null, x1: r1(g.p1.x + D), y1: r1(g.p1.y + D) });
+        if (it.a2 && idMap.has(it.a2.id)) n.a2 = { ...it.a2, id: idMap.get(it.a2.id) };
+        else Object.assign(n, { a2: null, x2: r1(g.p2.x + D), y2: r1(g.p2.y + D) });
+        copies.push(n);
+      } else {
+        const n = { ...movedCopy(it, D, D), id: idMap.get(it.id) };
+        if (it.type === 'timing') n.doc = deepCopy(it.doc);
+        copies.push(n);
+      }
+    }
+    const strokes = [...lasso.strokes].map((s) => shiftStroke(s, D, D));
+    nbCommit({ strokes: nb.strokes.concat(strokes), items: nb.items.concat(copies) });
+    lasso = { strokes: new Set(strokes), ids: new Set(idMap.values()) };
+    renderRail();
+  }
+
+  // 有選到手寫時，點筆盒的顏色就改選取的手寫顏色
+  function recolorLasso(c) {
+    const changed = new Set();
+    const strokes = nb.strokes.map((s) => {
+      if (!lasso.strokes.has(s)) return s;
+      const n = { ...s, c };
+      changed.add(n);
+      return n;
+    });
+    const ids = lasso.ids;
+    nbCommit({ strokes });
+    lasso = { strokes: changed, ids };
+  }
+
+  function clearLasso() {
+    if (!lasso) return;
+    lasso = null;
+    renderRail();
+    scheduleDraw();
+  }
+
+  // 套索的線、選起來的手寫（藍色光暈）與虛線框
+  function drawLasso(c) {
+    const k = V().k;
+    if (act && act.kind === 'lasso' && act.pts.length >= 4) {
+      const p = act.pts;
+      c.save();
+      c.beginPath();
+      c.moveTo(p[0], p[1]);
+      for (let i = 2; i < p.length; i += 2) c.lineTo(p[i], p[i + 1]);
+      c.lineWidth = 1.5 / k;
+      c.setLineDash([6 / k, 5 / k]);
+      c.strokeStyle = '#0a84ff';
+      c.stroke();
+      c.restore();
+      return;
+    }
+    if (!lasso || tool() !== 'lasso') return;
+    const moving = act && act.kind === 'lmove' && act.moved;
+    c.save();
+    if (moving) c.translate(act.dx, act.dy);
+    for (const s of lasso.strokes) {
+      c.save();
+      c.globalAlpha = 0.35;
+      paintStroke(c, { ...s, t: 'pen', c: '#0a84ff', w: (s.pr ? s.w * 1.5 : s.w) + 6 / k, pr: 0 });
+      c.restore();
+      paintStroke(c, s);
+    }
+    c.restore();
+    const b = lassoBounds();
+    if (!b) return;
+    const pad = 8 / k;
+    c.save();
+    c.lineWidth = 1.5 / k;
+    c.setLineDash([6 / k, 4 / k]);
+    c.strokeStyle = '#0a84ff';
+    c.strokeRect(b.x0 - pad, b.y0 - pad, b.x1 - b.x0 + pad * 2, b.y1 - b.y0 + pad * 2);
+    c.restore();
+  }
+
+  // =====================================================================
+  //  筆記：指標事件
+  // =====================================================================
+  const cp = new Map();   // 畫布上按著的 pointer
+  let act = null;         // 單一 pointer 的動作：draw／erase／move／pan
+  let pan = null;         // 手指捲動、縮放
+  let tapCand = null;     // 手指點一下（點開時序圖）
+  let hover = null;       // 橡皮擦游標位置
+  let badgeDown = null;   // 按著時序圖的「編輯」按鈕：{ pid, id }
+  let hoverSnap = null;   // 箭頭模式下滑鼠停在哪個可以黏的點
+
+  const touchPts = () => [...cp.values()].filter((p) => p.type === 'touch');
+  // 手指要不要直接拿來捲動：開了「只用 Pencil」而且不是選取工具
+  const fingersPan = () => ui.penOnly && tool() !== 'select';
+
+  function addPoint(ev, type) {
+    const q = toPage(ev.clientX, ev.clientY);
+    const p = act.s.p;
+    const n = p.length;
+    if (n >= 3) {
+      const dx = q.x - p[n - 3];
+      const dy = q.y - p[n - 2];
+      if (dx * dx + dy * dy < (0.7 / V().k) ** 2) return;
+    }
+    const pr = type === 'pen' && ev.pressure > 0 ? ev.pressure : 0.5;
+    p.push(r1(q.x), r1(q.y), Math.round(pr * 100) / 100);
+  }
+
+  const eraseR = () => ERASE_SIZES[ui.eraser.s] / V().k;
+
+  // 橡皮擦從上一個位置掃到 q：物件橡皮擦整條刪除，像素橡皮擦只切掉碰到的部分
+  function eraseAt(q) {
+    hover = q;
+    const a = act.last || q;
+    act.last = q;
+    const r = eraseR();
+    let out;
+    let changed = false;
+    if (ui.eraser.m === 'object') {
+      out = nb.strokes.filter((s) => !strokeTouched(s, a, q, r));
+      changed = out.length !== nb.strokes.length;
+    } else {
+      out = [];
+      for (const s of nb.strokes) {
+        const parts = cutStroke(s, a, q, r);
+        if (parts === s) {
+          out.push(s);
+        } else {
+          out.push(...parts);
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
+      nb.strokes = out;
+      act.changed = true;
+      baseDirty = true;
+    }
+    scheduleDraw();
+  }
+
+  function startAct(e) {
+    const q = toPage(e.clientX, e.clientY);
+    const common = { pid: e.pointerId, pointerType: e.pointerType, sx: e.clientX, sy: e.clientY };
+    const t = tool();
+    if (t === 'arrow') {
+      hoverSnap = null;
+      const sn = snapEnd(q, null);
+      const a = {
+        id: uid(), type: 'arrow', a1: sn.att, a2: null, x1: r1(sn.x), y1: r1(sn.y), x2: r1(sn.x), y2: r1(sn.y),
+        c: INK, t: '', hd: ui.arrowHd, rt: ui.arrowRt, b: 0, la: -Math.PI / 2, dash: 0,
+      };
+      act = { ...common, kind: 'arrow', a, q0: q, moved: false, left: !sn.att, snapPt: sn.att ? { x: sn.x, y: sn.y } : null };
+      drag = { map: new Map(), hide: new Set(), extra: [a] };
+      scheduleDraw();
+      return;
+    }
+    if (t === 'select') {
+      const get = getter();
+      // 先看是不是按在選取物件的控制點：四角、箭頭兩端、箭頭中間
+      const cur = selId && nb.items.find((x) => x.id === selId);
+      if (cur && cur.type !== 'timing') {
+        const h = handleAt(cur, q, get);
+        if (h && h.kind === 'corner' && cur.type !== 'arrow') {
+          act = { ...common, kind: 'resize', item: cur, corner: h.i, moved: false };
+          return;
+        }
+        if (h && cur.type === 'arrow' && (h.kind === 'end' || h.kind === 'bend')) {
+          act = { ...common, kind: h.kind === 'end' ? 'aend' : 'bend', item: cur, which: h.which, moved: false };
+          return;
+        }
+      }
+      const it = hitDiagram(q, get) || cardAt(q.x, q.y);
+      if (it && it.type === 'timing') {
+        selId = null;
+        act = { ...common, kind: 'move', item: it, ox: it.x, oy: it.y, qx: q.x, qy: q.y, x: it.x, y: it.y, moved: false };
+        baseDirty = true;
+      } else if (it) {
+        const wasSel = selId === it.id;
+        selId = it.id;
+        act = { ...common, kind: 'drag', item: it, qx: q.x, qy: q.y, moved: false, wasSel };
+      } else {
+        selId = null;
+        act = { ...common, kind: 'pan', vx: V().x, vy: V().y };
+      }
+      scheduleDraw();
+      return;
+    }
+    if (t === 'lasso') {
+      // 按在選取框裡就是拖曳；按在外面就重新圈
+      if (lasso && lassoHit(q)) {
+        act = { ...common, kind: 'lmove', qx: q.x, qy: q.y, dx: 0, dy: 0, moved: false };
+      } else {
+        lasso = null;
+        act = { ...common, kind: 'lasso', pts: [r1(q.x), r1(q.y)] };
+        renderRail();
+      }
+      scheduleDraw();
+      return;
+    }
+    if (t === 'eraser') {
+      act = { ...common, kind: 'erase', before: nb.strokes, changed: false };
+      eraseAt(q);
+      return;
+    }
+    const hl = t === 'hl';
+    const ts = ui[t];
+    const bw = SK_SIZES[ts.s];
+    act = {
+      ...common,
+      kind: 'draw',
+      // 只有「筆」會隨 Pencil 的力道變粗細；單線筆和螢光筆粗細固定
+      s: { t, c: ts.c, w: hl ? bw * 4 : bw, pr: t === 'pen' && e.pointerType === 'pen' ? 1 : 0, p: [] },
+    };
+    addPoint(e, e.pointerType);
+    scheduleDraw();
+  }
+
+  function moveAct(e) {
+    const v = V();
+    if (act.kind === 'draw') {
+      const evs = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [];
+      for (const ce of evs.length ? evs : [e]) addPoint(ce, e.pointerType);
+      scheduleDraw();
+    } else if (act.kind === 'erase') {
+      eraseAt(toPage(e.clientX, e.clientY));
+    } else if (act.kind === 'lasso') {
+      const q = toPage(e.clientX, e.clientY);
+      const p = act.pts;
+      if (Math.hypot(q.x - p[p.length - 2], q.y - p[p.length - 1]) > 2 / v.k) p.push(r1(q.x), r1(q.y));
+      scheduleDraw();
+    } else if (act.kind === 'lmove') {
+      if (!act.moved && Math.hypot(e.clientX - act.sx, e.clientY - act.sy) <= 4) return;
+      const q = toPage(e.clientX, e.clientY);
+      // 整數位移：手寫和方塊、時序圖一起移動時才不會差半個像素
+      act.dx = Math.round(q.x - act.qx);
+      act.dy = Math.round(q.y - act.qy);
+      const objs = lassoItems().map((o) => shiftItem(o, act.dx, act.dy));
+      if (!act.moved) {
+        act.moved = true;
+        baseDirty = true;
+        if (objs.length) beginDrag(objs);
+      } else if (drag) {
+        for (const o of objs) drag.map.set(o.id, o);
+      }
+      scheduleDraw();
+    } else if (act.kind === 'move') {
+      const q = toPage(e.clientX, e.clientY);
+      act.x = act.ox + (q.x - act.qx);
+      act.y = act.oy + (q.y - act.qy);
+      if (Math.hypot(e.clientX - act.sx, e.clientY - act.sy) > 5) act.moved = true;
+      scheduleDraw();
+    } else if (act.kind === 'arrow') {
+      const q = toPage(e.clientX, e.clientY);
+      if (!act.moved && Math.hypot(e.clientX - act.sx, e.clientY - act.sy) <= 4) return;
+      act.moved = true;
+      const get = getter();
+      const a0 = act.a;
+      const start = a0.a1 ? get(a0.a1.id) : null;
+      // 從方塊拖出去之後才算數，避免一按下就變成自迴圈
+      if (start && !act.left) {
+        const tol = 6 / v.k;
+        if (q.x < start.x - tol || q.x > start.x + start.w + tol || q.y < start.y - tol || q.y > start.y + start.h + tol) act.left = true;
+      }
+      const p1 = endRaw(a0.a1, a0.x1, a0.y1, get);
+      let sn = snapEnd(q, a0.a1 && a0.a1.f ? null : p1);
+      const same = sn.att && a0.a1 && sn.att.id === a0.a1.id;
+      if (same && (!act.left || !sn.att.f)) sn = { att: null, x: q.x, y: q.y };
+      const a = { ...a0, a2: sn.att, x2: r1(sn.x), y2: r1(sn.y) };
+      act.a = a;
+      drag.extra = [a];
+      act.snapPt = sn.att ? { x: sn.x, y: sn.y } : null;
+      scheduleDraw();
+    } else if (act.kind === 'drag' || act.kind === 'resize' || act.kind === 'aend' || act.kind === 'bend') {
+      if (!act.moved && Math.hypot(e.clientX - act.sx, e.clientY - act.sy) <= 4) return;
+      if (!act.moved) {
+        act.moved = true;
+        beginDrag([act.item]);
+      }
+      const q = toPage(e.clientX, e.clientY);
+      const get = getter();
+      let o;
+      if (act.kind === 'drag') o = movedCopy(act.item, q.x - act.qx, q.y - act.qy);
+      else if (act.kind === 'resize') o = resizedCopy(act.item, act.corner, q);
+      else if (act.kind === 'aend') o = endMoved(act.item, act.which, q, get);
+      else o = bentCopy(act.item, q, get);
+      drag.map.set(o.id, o);
+      scheduleDraw();
+    } else if (act.kind === 'pan') {
+      v.x = act.vx - (e.clientX - act.sx) / v.k;
+      v.y = act.vy - (e.clientY - act.sy) / v.k;
+      viewChanged();
+    }
+  }
+
+  function endAct(cancelled) {
+    const a = act;
+    act = null;
+    if (a.kind === 'draw') {
+      if (!(cancelled && a.pointerType === 'touch') && a.s.p.length) nbCommit({ strokes: nb.strokes.concat([a.s]) });
+      else scheduleDraw();
+    } else if (a.kind === 'lasso') {
+      if (!cancelled) selectLasso(a.pts);
+      renderRail();
+      scheduleDraw();
+      if (lasso) flash('拖曳框內可以移動；上方按鈕可以拷貝成圖片、複製、刪除；點筆盒的顏色可以改手寫的顏色。', 4000);
+    } else if (a.kind === 'lmove') {
+      drag = null;
+      baseDirty = true;
+      if (a.moved && !cancelled && (a.dx || a.dy)) commitLassoMove(a.dx, a.dy);
+      scheduleDraw();
+    } else if (a.kind === 'erase') {
+      if (a.changed) {
+        const now = nb.strokes;
+        nb.strokes = a.before;
+        nbCommit({ strokes: now });
+      }
+      scheduleDraw();
+    } else if (a.kind === 'move') {
+      if (a.moved && !cancelled) {
+        const moved = { ...a.item, x: Math.round(a.x), y: Math.round(a.y) };
+        const cached = itemImgs.get(a.item);
+        if (cached) itemImgs.set(moved, cached);
+        nbCommit({ items: nb.items.map((x) => (x === a.item ? moved : x)) });
+      } else {
+        baseDirty = true;
+        scheduleDraw();
+        if (!cancelled) openEditor(a.item.id);
+      }
+    } else if (a.kind === 'arrow') {
+      drag = null;
+      const n = a.a;
+      const loop = n.a1 && n.a2 && n.a1.f && n.a1.id === n.a2.id;
+      const get = getter();
+      const g = arrowGeom(n, get);
+      // 沒拖出起點的方塊就放開，不算一條箭頭
+      const s1 = n.a1 && get(n.a1.id);
+      const inside = !n.a2 && s1 && n.x2 >= s1.x && n.x2 <= s1.x + s1.w && n.y2 >= s1.y && n.y2 <= s1.y + s1.h;
+      if (!cancelled && a.moved && !inside && (loop || Math.hypot(g.p2.x - g.p1.x, g.p2.y - g.p1.y) >= 12 / V().k)) {
+        commitNewArrow(n);
+      } else {
+        scheduleDraw();
+        // 點一下（沒拖）：幫點到的方塊或箭頭加文字
+        if (!cancelled && !a.moved) {
+          const hit = hitDiagram(a.q0, getter());
+          if (hit) openLabelDialog(hit.id);
+        }
+      }
+    } else if (a.kind === 'drag' || a.kind === 'resize' || a.kind === 'aend' || a.kind === 'bend') {
+      const o = drag && drag.map.get(a.item.id);
+      drag = null;
+      baseDirty = true;
+      if (a.moved && o && !cancelled) replaceItems([o]);
+      else scheduleDraw();
+      // 再點一下已選取的方塊或箭頭：改文字
+      if (a.kind === 'drag' && !a.moved && !cancelled && a.wasSel && a.item.type !== 'image') openLabelDialog(a.item.id);
+    } else if (a.kind === 'pan') {
+      saveUISoon();
+    }
+  }
+
+  // 第二根手指放下時，取消手指剛開始的動作
+  function cancelAct() {
+    if (!act) return;
+    const a = act;
+    act = null;
+    if (a.kind === 'erase' && a.changed) nb.strokes = a.before;
+    drag = null;
+    baseDirty = true;
+    scheduleDraw();
+  }
+
+  function startPan() {
+    const pts = touchPts();
+    if (!pts.length) {
+      pan = null;
+      return;
+    }
+    const two = pts.length >= 2;
+    const mid = two ? { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 } : { x: pts[0].x, y: pts[0].y };
+    const dist = two ? Math.max(1, Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y)) : 0;
+    pan = { dist, k: V().k, page: toPage(mid.x, mid.y) };
+  }
+
+  function updatePan() {
+    const pts = touchPts();
+    if (!pts.length) return;
+    const two = pts.length >= 2;
+    const mid = two ? { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 } : { x: pts[0].x, y: pts[0].y };
+    let k = pan.k;
+    if (two && pan.dist) k = clamp((pan.k * Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y)) / pan.dist, SK_MIN_K, SK_MAX_K);
+    const r = canvas.getBoundingClientRect();
+    const v = V();
+    v.k = k;
+    v.x = pan.page.x - (mid.x - r.left) / k;
+    v.y = pan.page.y - (mid.y - r.top) / k;
+    viewChanged();
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    if (e.pointerType === 'pen' && !ui.penSeen) {
+      ui.penSeen = true;
+      ui.penOnly = true;
+      saveUI();
+      renderRail();
+      flash('偵測到 Apple Pencil，已開啟「只用 Pencil 畫圖」：手指改成捲動、縮放，點一下時序圖可以編輯。要關掉請按筆盒最下面的「…」。', 7000);
+    }
+    // 時序圖的「編輯」按鈕優先，任何模式、任何輸入都能點
+    if (!act && !pan && !badgeDown && !cp.size) {
+      const bid = badgeAt(e.clientX, e.clientY);
+      if (bid) {
+        badgeDown = { pid: e.pointerId, id: bid };
+        try { canvas.setPointerCapture(e.pointerId); } catch { /* 略過 */ }
+        scheduleDraw();
+        return;
+      }
+    }
+    // 同一個 pointer 又按下，表示上一次的放開事件漏接了
+    if (cp.has(e.pointerId)) canvasPointerEnd({ pointerId: e.pointerId, type: 'pointercancel' });
+    // 用 Pencil 畫的時候，手掌或手指的接觸一律忽略
+    if (e.pointerType === 'touch' && act && act.pointerType === 'pen') return;
+    try { canvas.setPointerCapture(e.pointerId); } catch { /* 略過 */ }
+    cp.set(e.pointerId, { x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY, t: performance.now(), type: e.pointerType });
+    if (e.pointerType === 'touch') {
+      const n = touchPts().length;
+      tapCand = n === 1 && fingersPan() && !act ? { id: e.pointerId } : null;
+      if (fingersPan() || n >= 2) {
+        if (act && act.pointerType === 'touch') cancelAct();
+        startPan();
+        return;
+      }
+    }
+    if (pan || act) return;
+    startAct(e);
+  });
+
+  canvas.addEventListener('pointermove', (e) => {
+    const p = cp.get(e.pointerId);
+    if (!p) {
+      if (e.pointerType === 'mouse' && !badgeDown) {
+        const c = badgeAt(e.clientX, e.clientY) ? 'pointer' : canvasCursor();
+        if (canvas.style.cursor !== c) canvas.style.cursor = c;
+      }
+      if (tool() === 'arrow' && e.pointerType !== 'touch') {
+        const sn = snapEnd(toPage(e.clientX, e.clientY), null);
+        const hs = sn.att ? { x: sn.x, y: sn.y } : null;
+        if (JSON.stringify(hs) !== JSON.stringify(hoverSnap)) {
+          hoverSnap = hs;
+          scheduleDraw();
+        }
+      }
+      if (tool() === 'eraser' && e.pointerType !== 'touch') {
+        hover = toPage(e.clientX, e.clientY);
+        scheduleDraw();
+      }
+      return;
+    }
+    if (e.pointerType === 'mouse' && e.buttons === 0) {
+      canvasPointerEnd(e);
+      return;
+    }
+    p.x = e.clientX;
+    p.y = e.clientY;
+    if (tapCand && tapCand.id === e.pointerId && Math.hypot(p.x - p.sx, p.y - p.sy) > 8) tapCand = null;
+    if (pan && p.type === 'touch') {
+      updatePan();
+      return;
+    }
+    if (act && act.pid === e.pointerId) moveAct(e);
+  });
+
+  function canvasPointerEnd(e) {
+    if (badgeDown && badgeDown.pid === e.pointerId) {
+      const b = badgeDown;
+      badgeDown = null;
+      scheduleDraw();
+      if (e.type === 'pointerup' && badgeAt(e.clientX, e.clientY) === b.id) openEditor(b.id);
+      return;
+    }
+    const p = cp.get(e.pointerId);
+    if (!p) return;
+    cp.delete(e.pointerId);
+    const cancelled = e.type === 'pointercancel' || e.type === 'lostpointercapture';
+    if (act && act.pid === e.pointerId) {
+      endAct(cancelled);
+      return;
+    }
+    if (p.type === 'touch' && pan) {
+      const isTap = tapCand && tapCand.id === e.pointerId && !cancelled && performance.now() - p.t < 500;
+      tapCand = null;
+      const left = touchPts().length;
+      if (left && (fingersPan() || left >= 2)) startPan();
+      else {
+        pan = null;
+        saveUISoon();
+      }
+      if (isTap) {
+        const q = toPage(p.x, p.y);
+        const hit = tool() === 'arrow' ? hitDiagram(q, getter()) : null;
+        const it = hit ? null : itemAt(q.x, q.y);
+        if (hit) openLabelDialog(hit.id);
+        else if (it) openEditor(it.id);
+      }
+    }
+  }
+  canvas.addEventListener('pointerup', canvasPointerEnd);
+  canvas.addEventListener('pointercancel', canvasPointerEnd);
+  canvas.addEventListener('lostpointercapture', canvasPointerEnd);
+  canvas.addEventListener('pointerleave', (e) => {
+    if (e.pointerType !== 'touch' && hover && !act) {
+      hover = null;
+      scheduleDraw();
+    }
+  });
+
+  canvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const v = V();
+    if (e.ctrlKey || e.metaKey) {
+      const q = toPage(e.clientX, e.clientY);
+      const r = canvas.getBoundingClientRect();
+      v.k = clamp(v.k * Math.exp(-e.deltaY * 0.0025), SK_MIN_K, SK_MAX_K);
+      v.x = q.x - (e.clientX - r.left) / v.k;
+      v.y = q.y - (e.clientY - r.top) / v.k;
+    } else {
+      v.x += (e.shiftKey ? e.deltaY : e.deltaX) / v.k;
+      v.y += (e.shiftKey ? 0 : e.deltaY) / v.k;
+    }
+    viewChanged();
+    saveUISoon();
+  }, { passive: false });
+
+  // iOS Safari 的捏合手勢事件：擋掉整頁縮放
+  document.addEventListener('gesturestart', (e) => e.preventDefault(), { passive: false });
+
+  // =====================================================================
+  //  筆記：工具列與選單
+  // =====================================================================
+  // 依目前狀態更新頂部工具列、筆盒、浮動按鈕
+  function renderRail() {
+    document.body.classList.toggle('markup', ui.mode === 'draw');
+    $('#markupBtn').classList.toggle('active', ui.mode === 'draw');
+    $('#arrowBtn').classList.toggle('active', ui.mode === 'arrow');
+    // 筆盒：每支筆的筆尖畫成它自己的顏色
+    document.querySelectorAll('[data-sk-tool]').forEach((b) => {
+      const k = b.dataset.skTool;
+      b.classList.toggle('active', k === ui.skTool);
+      if (ui[k] && ui[k].c) b.style.setProperty('--tip', ui[k].c);
+    });
+    // 橡皮擦沒有顏色；套索有選到手寫時，顏色用來改選取的手寫
+    const lassoColor = ui.skTool === 'lasso' && lasso && lasso.strokes.size > 0;
+    const ts = ui.skTool === 'eraser' || ui.skTool === 'lasso' ? null : ui[ui.skTool];
+    $('.pal-colors').classList.toggle('dim', !ts && !lassoColor);
+    const preset = ts && SK_COLORS.includes(ts.c);
+    document.querySelectorAll('[data-sk-color]').forEach((b) => b.classList.toggle('on', !!ts && b.dataset.skColor === ts.c));
+    const wheel = $('#skWheel');
+    wheel.classList.toggle('on', !!ts && !preset);
+    if (ts) {
+      wheel.querySelector('i').style.background = ts.c;
+      wheel.querySelector('input').value = ts.c;
+    }
+    const noUndo = !nbHistory.length;
+    $('#skUndo').disabled = noUndo;
+    $('#undoTop').disabled = noUndo;
+    $('#skRedo').disabled = !nbFuture.length;
+    $('#gridBtn').classList.toggle('off', !ui.grid);
+    zoomBtn.textContent = `${Math.round(V().k * 100)}%`;
+    canvas.style.cursor = canvasCursor();
+    $('#nbTitle').textContent = nb.title || '未命名筆記';
+    document.title = `${nb.title || '未命名筆記'} – TimingPad`;
+  }
+
+  function canvasCursor() {
+    const t = tool();
+    return t === 'eraser' ? 'none' : t === 'select' || t === 'lasso' ? 'default' : 'crosshair';
+  }
+
+  // 模式：'draw' 畫圖｜'select' 選取、移動｜'arrow' 畫箭頭（箭頭工具還沒啟用）
+  function setMode(m) {
+    if (ui.mode === m) return;
+    ui.mode = m;
+    lasso = null;
+    hover = null;
+    hoverSnap = null;
+    if (m !== 'select') selId = null;
+    saveUI();
+    renderRail();
+    scheduleDraw();
+    flash(notebookHint(), 4000);
+  }
+
+  // 點筆盒裡的筆：沒選中就選它；已經選中再點一下，跳出粗細（橡皮擦是種類與大小）選單，跟無邊記一樣
+  function tapSkTool(b) {
+    const t = b.dataset.skTool;
+    if (ui.mode === 'draw' && ui.skTool === t && t !== 'lasso') openToolPop(b);
+    else {
+      closePop();
+      setSkTool(t);
+    }
+  }
+
+  const TOOL_NAME = { pen: '筆', mono: '單線筆', hl: '螢光筆', eraser: '橡皮擦', lasso: '套索' };
+
+  function luminance(hex) {
+    const n = parseInt(hex.slice(1), 16);
+    return (0.299 * (n >> 16) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255)) / 255;
+  }
+
+  function openToolPop(anchor) {
+    const t = anchor.dataset.skTool;
+    showPop(anchor, (root) => {
+      root.classList.add('toolpop');
+      if (t === 'eraser') {
+        const seg = document.createElement('div');
+        seg.className = 'tp-seg';
+        for (const [m, label] of [['pixel', '像素橡皮擦'], ['object', '物件橡皮擦']]) {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.textContent = label;
+          b.dataset.m = m;
+          b.classList.toggle('on', ui.eraser.m === m);
+          b.addEventListener('click', () => {
+            ui.eraser.m = m;
+            seg.querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b));
+            saveUI();
+            updateHint();
+          });
+          seg.append(b);
+        }
+        root.append(seg);
+      } else {
+        const h = document.createElement('div');
+        h.className = 'tp-title';
+        h.textContent = `${TOOL_NAME[t]}的粗細`;
+        root.append(h);
+      }
+      const row = document.createElement('div');
+      row.className = 'tp-sizes';
+      const cur = ui[t];
+      for (let i = 0; i < 5; i++) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.classList.toggle('on', cur.s === i);
+        b.setAttribute('aria-label', `大小 ${i + 1}`);
+        const d = t === 'eraser' ? 10 + i * 6 : t === 'hl' ? 6 + i * 4 : 3 + i * 3;
+        // 深色的筆在深色選單上看不見：沒選中的改用淺灰，選中的（白底）才用筆的顏色
+        const dark = t !== 'eraser' && luminance(cur.c) < 0.35;
+        b.innerHTML = t === 'eraser'
+          ? `<i class="ring" style="width:${d}px;height:${d}px"></i>`
+          : `<i class="dot" style="width:${d}px;height:${d}px;--dc:${dark ? '#e5e5ea' : cur.c};--lc:${cur.c}` +
+            `${t === 'hl' ? ';opacity:.6' : ''}"></i>`;
+        b.addEventListener('click', () => {
+          cur.s = i;
+          row.querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b));
+          saveUI();
+          renderRail();
+          scheduleDraw();
+        });
+        row.append(b);
+      }
+      root.append(row);
+    });
+  }
+
+  // 選工具時順便打開畫筆
+  function setSkTool(t) {
+    if (t !== ui.skTool || ui.mode !== 'draw') lasso = null;
+    ui.skTool = t;
+    if (t !== 'eraser') hover = null;
+    ui.mode = 'draw';
+    selId = null;
+    saveUI();
+    renderRail();
+    updateHint();
+    scheduleDraw();
+  }
+
+  // 改目前這支筆的顏色或粗細；選到橡皮擦時改回筆
+  function setToolStyle(key, value) {
+    if (key === 'c' && ui.mode === 'draw' && ui.skTool === 'lasso' && lasso && lasso.strokes.size) {
+      recolorLasso(value);
+      return;
+    }
+    if (ui.skTool === 'eraser' || ui.skTool === 'lasso' || !ui[ui.skTool]) {
+      ui.skTool = 'pen';
+      lasso = null;
+    }
+    ui[ui.skTool][key] = value;
+    ui.mode = 'draw';
+    selId = null;
+    saveUI();
+    renderRail();
+  }
+
+  // ---------- 彈出選單 ----------
+  const pop = $('#pop');
+  let popAnchor = null;
+
+  // items：[{ label, run, cls, sw（開關狀態）, keep（點了不關閉） }]；note：選單底部的說明文字
+  function openPop(anchor, items, note) {
+    showPop(anchor, (root) => fillPop(root, items, note));
+  }
+
+  // 通用彈出框：build(root) 負責放內容
+  function showPop(anchor, build) {
+    if (popAnchor === anchor) {
+      closePop();
+      return;
+    }
+    popAnchor = anchor;
+    pop.innerHTML = '';
+    pop.className = 'pop';
+    build(pop);
+    pop.hidden = false;
+    placePop(anchor);
+  }
+
+  function fillPop(root, items, note) {
+    const pop = root;
+    for (const it of items) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      if (it.cls) b.className = it.cls;
+      b.innerHTML = `<span>${esc(it.label)}</span>` +
+        (typeof it.sw === 'boolean' ? `<span class="switch${it.sw ? ' on' : ''}"></span>` : '');
+      b.addEventListener('click', () => {
+        if (!it.keep) closePop();
+        it.run(b);
+      });
+      pop.append(b);
+    }
+    if (note) {
+      const d = document.createElement('div');
+      d.className = 'note';
+      d.textContent = note;
+      pop.append(d);
+    }
+  }
+
+  // 位置：工具列按鈕往下開；畫面下半部的按鈕往上開；筆盒往左開
+  function placePop(anchor) {
+    const r = anchor.getBoundingClientRect();
+    const pw = pop.offsetWidth;
+    const ph = pop.offsetHeight;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    let x;
+    let y;
+    if (anchor.closest('#palette')) {
+      x = r.left - pw - 14;
+      y = r.top + r.height / 2 - ph / 2;
+    } else if (r.top > vh / 2) {
+      x = r.left + r.width / 2 - pw / 2;
+      y = r.top - ph - 10;
+    } else {
+      x = r.left + r.width / 2 - pw / 2;
+      y = r.bottom + 8;
+    }
+    pop.style.left = `${clamp(x, 8, vw - pw - 8)}px`;
+    pop.style.top = `${clamp(y, 8, vh - ph - 8)}px`;
+  }
+
+  function closePop() {
+    pop.hidden = true;
+    popAnchor = null;
+  }
+
+  // 點選單以外的地方就關閉（點開它的那顆按鈕交給按鈕自己處理）
+  document.addEventListener('pointerdown', (e) => {
+    if (pop.hidden) return;
+    if (pop.contains(e.target) || (popAnchor && popAnchor.contains(e.target))) return;
+    closePop();
+  }, true);
+  window.addEventListener('resize', closePop);
+
+  function openShareMenu(anchor) {
+    openPop(anchor, [
+      { label: '拷貝整頁圖片（貼給 Claude）', run: copyPageImage },
+      { label: '複製方塊與連線的文字（貼給 Claude）', run: copyDiagramText },
+      { label: '整頁匯出 PNG', run: guarded(exportPagePNG) },
+      { label: '儲存筆記檔', run: guarded(saveNotebookFile) },
+      { label: '開啟筆記檔', run: () => fileInput.click() },
+    ], '方塊與連線的文字讓 Claude 不用辨識圖片；時序圖在編輯器裡按「複製文字」。');
+  }
+
+  function openZoomMenu(anchor) {
+    openPop(anchor, [
+      { label: '縮放到看得見全部', run: fitView },
+      { label: '50%', run: () => setZoom(0.5) },
+      { label: '100%', run: () => setZoom(1) },
+      { label: '200%', run: () => setZoom(2) },
+    ]);
+  }
+
+  function openMoreMenu(anchor) {
+    const items = () => [
+      {
+        label: '只用 Pencil 畫圖',
+        sw: ui.penOnly,
+        keep: true,
+        run: (b) => {
+          ui.penOnly = !ui.penOnly;
+          saveUI();
+          b.querySelector('.switch').classList.toggle('on', ui.penOnly);
+        },
+      },
+      { label: '關閉畫筆（選取、移動）', run: () => setMode('select') },
+    ];
+    openPop(anchor, items(), '開啟「只用 Pencil 畫圖」後，手指只用來捲動、縮放與點開時序圖。');
+  }
+
+  function newNotebook() {
+    if (!nb.strokes.length && !nb.items.length && !nb.title) return;
+    if (!confirm('開一份新筆記？目前的筆記會被清空（可以按復原找回來）。要保留的話，先用分享圖示的「儲存筆記檔」備份。')) return;
+    nbCommit({ strokes: [], items: [] });
+    nb.title = '';
+    nbSaveSoon();
+    fitView();
+    renderRail();
+  }
+
+  function insertTiming() {
+    const d = blankDoc();
+    const probe = { id: uid(), type: 'timing', x: 0, y: 0, doc: d };
+    const e = itemVisual(probe);
+    const v = V();
+    const cx = v.x + cssW / v.k / 2;
+    const cy = v.y + cssH / v.k / 2;
+    const x = Math.round(Math.max(v.x + 20 / v.k, cx - e.w / 2));
+    let y = Math.round(Math.max(v.y + 20 / v.k, cy - e.h / 2));
+    // 跟既有的時序圖重疊就往下挪，直到找到空位
+    for (let guard = 0; guard < 200; guard++) {
+      const hitItem = nb.items.find((it) => {
+        const ib = itemBox(it);
+        return x < ib.x1 && x + e.w > ib.x0 && y < ib.y1 && y + e.h > ib.y0;
+      });
+      if (!hitItem) break;
+      y = Math.round(itemBox(hitItem).y1 + 24);
+    }
+    const item = { ...probe, x, y };
+    itemImgs.set(item, e);
+    nbCommit({ items: nb.items.concat([item]) });
+    // 新卡片若在畫面外，捲過去讓它看得到
+    if (y + e.h > v.y + cssH / v.k) {
+      v.y = Math.min(y + e.h + 20 / v.k - cssH / v.k, y - 20 / v.k);
+      viewChanged();
+      saveUISoon();
+    }
+    openEditor(item.id);
+  }
+
+  const nbBase = () => safeName(nb.title, 'TimingPad筆記');
+
+  function saveNotebookFile() {
+    const blob = new Blob([JSON.stringify(nbData())], { type: 'application/json' });
+    return saveBlob(blob, `${nbBase()}.timingpad.json`);
+  }
+
+  // only：只畫套索選到的東西（{ strokes, ids }），外框也只算選到的
+  async function renderPageBlob(only) {
+    const b = only ? lassoBounds() : contentBounds();
+    if (!b) throw new Error('筆記還是空的');
+    const pick = (it) => !only || only.ids.has(it.id) ||
+      (it.type === 'arrow' && it.a1 && it.a2 && only.ids.has(it.a1.id) && only.ids.has(it.a2.id));
+    await Promise.all(nb.items.map((it) => (it.type === 'timing' ? itemVisual(it).promise
+      : it.type === 'image' ? imageEntry(it.src).promise : null)));
+    const pad = 30;
+    const w = b.x1 - b.x0 + pad * 2;
+    const h = b.y1 - b.y0 + pad * 2;
+    const scale = Math.min(2, Math.sqrt(16e6 / (w * h)));
+    const c = document.createElement('canvas');
+    c.width = Math.max(1, Math.ceil(w * scale));
+    c.height = Math.max(1, Math.ceil(h * scale));
+    const g = c.getContext('2d');
+    g.fillStyle = '#ffffff';
+    g.fillRect(0, 0, c.width, c.height);
+    g.setTransform(scale, 0, 0, scale, (pad - b.x0) * scale, (pad - b.y0) * scale);
+    for (const it of nb.items) {
+      if (!pick(it)) continue;
+      if (it.type === 'timing') paintItem(g, it, it.x, it.y, 1, false);
+      else if (it.type === 'image') paintImage(g, it);
+    }
+    paintDiagram(g, getter(), pick, null);
+    for (const s of nb.strokes) if (!only || only.strokes.has(s)) paintStroke(g, s);
+    return canvasToBlob(c);
+  }
+
+  async function exportPagePNG() {
+    await saveBlob(await renderPageBlob(), `${nbBase()}.png`);
+  }
+
+  // 拷貝成圖片，直接貼到 Claude 的對話框
+  function copyPageImage(only) {
+    if (only && !only.strokes) only = null;   // 從選單呼叫時會帶進點擊事件
+    if (!only && !contentBounds()) {
+      alert('筆記還是空的。');
+      return;
+    }
+    if (!navigator.clipboard || typeof ClipboardItem === 'undefined') {
+      alert('這個瀏覽器不支援拷貝圖片，請改用「整頁匯出 PNG」。');
+      return;
+    }
+    // Safari 要在點擊當下就呼叫 clipboard.write，所以把產生圖片的 Promise 直接交給 ClipboardItem
+    navigator.clipboard.write([new ClipboardItem({ 'image/png': renderPageBlob(only) })])
+      .then(() => flash(only ? '已拷貝選取範圍的圖片，可以直接貼到 Claude 的對話框。' : '已拷貝整頁圖片，可以直接貼到 Claude 的對話框。'))
+      .catch((err) => alert(`拷貝失敗：${err && err.message ? err.message : err}`));
+  }
+
+  // 點標題：改名，以及開檔、存檔
+  function openMenu() {
+    const applyTitle = (root) => {
+      const t = root.querySelector('#nbTitleInput').value.trim();
+      if (t !== nb.title) {
+        // 改名也算一步，復原時依序退回
+        pushNbHistory({ strokes: nb.strokes, items: nb.items, title: nb.title });
+        nb.title = t;
+        nbChanged();
+      }
+    };
+    openDialog({
+      title: '筆記',
+      html: `<div class="field"><label for="nbTitleInput">標題</label>
+          <input id="nbTitleInput" type="text" value="${esc(nb.title)}" placeholder="未命名筆記" autocomplete="off"></div>
+        <div class="menu-list">
+          <button type="button" data-m="save">儲存筆記檔（.timingpad.json）</button>
+          <button type="button" data-m="open">開啟筆記檔</button>
+        </div>
+        <div class="muted small">筆記會自動存在這台裝置的瀏覽器裡；要備份或換裝置請用「儲存筆記檔」。<br>TimingPad v${APP_VERSION}</div>`,
+      init: (root) => {
+        root.querySelectorAll('[data-m]').forEach((b) => b.addEventListener('click', () => {
+          applyTitle(root);
+          closeDialog();
+          const m = b.dataset.m;
+          if (m === 'save') guarded(saveNotebookFile)();
+          else if (m === 'open') fileInput.click();
+        }));
+      },
+      focus: '#nbTitleInput',
+      actions: [{ label: '完成', primary: true, cls: 'primary', run: (root) => applyTitle(root) }],
+    });
+  }
+
+  fileInput.addEventListener('change', async () => {
+    const f = fileInput.files[0];
+    fileInput.value = '';
+    if (!f) return;
+    try {
+      const loaded = normalizeNotebook(JSON.parse(await f.text()));
+      nbCommit({ strokes: loaded.strokes, items: loaded.items });
+      nb.title = loaded.title;
+      renderRail();
+      nbSaveSoon();
+      fitView();
+    } catch (err) {
+      alert(`無法開啟這個檔案：${err.message}`);
+    }
+  });
+
+  function buildRail() {
+    // 五個預設色，加上最後一格自選色（點了叫出系統的調色盤）
+    $('#skColors').innerHTML = SK_COLORS.map((c) => `<button type="button" class="sw" data-sk-color="${c}" ` +
+      `style="background:${c}" aria-label="顏色 ${c}"></button>`).join('') +
+      '<label class="sw wheel" id="skWheel" title="自選顏色"><i></i>' +
+      '<input type="color" aria-label="自選顏色"></label>';
+    document.querySelectorAll('[data-sk-tool]').forEach((b) => b.addEventListener('click', () => tapSkTool(b)));
+    document.querySelectorAll('[data-sk-color]').forEach((b) => b.addEventListener('click', () => {
+      setToolStyle('c', b.dataset.skColor);
+    }));
+    $('#skWheel input').addEventListener('input', (e) => {
+      if (HEX.test(e.target.value)) setToolStyle('c', e.target.value.toLowerCase());
+    });
+    $('#skUndo').addEventListener('click', nbUndo);
+    $('#skRedo').addEventListener('click', nbRedo);
+    $('#undoTop').addEventListener('click', nbUndo);
+    $('#palMore').addEventListener('click', (e) => openMoreMenu(e.currentTarget));
+    $('#markupBtn').addEventListener('click', () => setMode(ui.mode === 'draw' ? 'select' : 'draw'));
+    $('#addTiming').addEventListener('click', insertTiming);
+    $('#addImage').addEventListener('click', (e) => openImageMenu(e.currentTarget));
+    $('#addShape').addEventListener('click', (e) => openShapeGallery(e.currentTarget));
+    $('#addSticky').addEventListener('click', () => insertShape('sticky'));
+    $('#addText').addEventListener('click', () => insertShape('text'));
+    $('#arrowBtn').addEventListener('click', () => setMode(ui.mode === 'arrow' ? 'select' : 'arrow'));
+    $('#titleBtn').addEventListener('click', openMenu);
+    $('#shareBtn').addEventListener('click', (e) => openShareMenu(e.currentTarget));
+    $('#newBtn').addEventListener('click', newNotebook);
+    zoomBtn.addEventListener('click', (e) => openZoomMenu(e.currentTarget));
+    $('#fitBtn').addEventListener('click', fitView);
+    $('#gridBtn').addEventListener('click', () => {
+      ui.grid = !ui.grid;
+      saveUI();
+      renderRail();
+      viewChanged();
+    });
+  }
+
+  // =====================================================================
+  //  鍵盤
+  // =====================================================================
+  document.addEventListener('keydown', (e) => {
+    if (dlg.open) return;
+    if (e.target && e.target.matches && e.target.matches('input, textarea, select')) return;
+    const mod = e.ctrlKey || e.metaKey;
+    const k = e.key.toLowerCase();
+    if (mod && k === 's') {
+      e.preventDefault();
+      guarded(saveNotebookFile)();
+      return;
+    }
+    if (isEditing()) {
+      if (mod && k === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
+      if (mod && k === 'y') { e.preventDefault(); redo(); return; }
+      if (k === 'escape') { closeEditor(); return; }
+      if (mod || e.altKey) return;
+      const tools = { t: 'toggle', 1: '1', 0: '0', z: 'z', x: 'x' };
+      if (tools[k]) { setTool(tools[k]); return; }
+      if (k === 'delete' && ui.sel) {
+        e.preventDefault();
+        commit(() => removeSig(ui.sel));
+      }
+      return;
+    }
+    // 用快捷鍵時，拿掉工具列按鈕被點過後留下的焦點框
+    const ae = document.activeElement;
+    if (ae && ae.tagName === 'BUTTON' && !['Enter', ' ', 'Tab'].includes(e.key)) ae.blur();
+    if (mod && k === 'z') { e.preventDefault(); if (e.shiftKey) nbRedo(); else nbUndo(); return; }
+    if (mod && k === 'y') { e.preventDefault(); nbRedo(); return; }
+    if (mod || e.altKey) return;
+    if (k === 'escape') {
+      closePop();
+      if (selId) { selId = null; scheduleDraw(); }
+      clearLasso();
+      return;
+    }
+    if ((k === 'delete' || k === 'backspace') && lasso && tool() === 'lasso') {
+      e.preventDefault();
+      deleteLasso();
+      return;
+    }
+    if ((k === 'delete' || k === 'backspace') && selId && tool() === 'select') {
+      e.preventDefault();
+      deleteSelected();
+      return;
+    }
+    if (k === 'v') { setMode('select'); return; }
+    if (k === 'a') { setMode(ui.mode === 'arrow' ? 'select' : 'arrow'); return; }
+    const skTools = { p: 'pen', m: 'mono', h: 'hl', e: 'eraser', l: 'lasso' };
+    if (skTools[k]) setSkTool(skTools[k]);
+  });
+
+  // =====================================================================
+  //  啟動
+  // =====================================================================
+  loadUI();
+  loadNotebook();
+  buildRail();
+  renderRail();
+  updateHint();
+  if (firstRun) flash(notebookHint(), 9000);
+  new ResizeObserver(resizeStage).observe(stage);
+
+  const flushSave = () => {
+    if (isEditing()) syncEditor();
+    nbSaveNow();
+    saveUI();
+  };
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushSave(); });
+  window.addEventListener('pagehide', flushSave);
+
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+
+  // 本機開發時預設不註冊 service worker，避免看到舊快取；網址加 ?sw=1 可強制註冊
+  if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
+    const dev = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname) && !/[?&]sw=1\b/.test(location.search);
+    if (!dev) navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
+
+  // 給除錯與測試用
+  window.TimingPad = {
+    nb,
+    ui,
+    get doc() { return doc; },
+    openEditor,
+    closeEditor,
+    waveDromText,
+    buildExport,
+    normalizeNotebook,
+    renderPageBlob,
+    get selId() { return selId; },
+    get lasso() { return lasso; },
+    insertShape,
+    diagramText,
+    setMode,
+  };
+})();
