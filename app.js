@@ -22,7 +22,7 @@
 'use strict';
 (() => {
   // ---------- 常數 ----------
-  const APP_VERSION = '0.20.0';
+  const APP_VERSION = '0.21.0';
   const NB_KEY = 'timingpad.notebook.v2';
   const UI_KEY = 'timingpad.ui.v2';
   const OLD_DOC_KEY = 'timingpad.doc.v1';
@@ -487,6 +487,23 @@
     return s;
   }
 
+  // 訊號名稱欄的寬度：預設 NAME_W，名稱太長（例如 TxDetectRx/Loopback 加上前綴）就加寬到放得下，最多 MAX_NAME_W。
+  // extra：名稱以外佔的寬度（匯出的圖右邊留 12px＋左邊一點空；編輯器還有色點和 SIG／BUS 標籤）
+  const MAX_NAME_W = 360;
+  let lastNameW = 0;
+  let measureCtx = null;
+  function textW(t, font) {
+    if (!measureCtx) measureCtx = document.createElement('canvas').getContext('2d');
+    measureCtx.font = font;
+    return measureCtx.measureText(t).width;
+  }
+  function nameW(d, extra = 24, font = `600 13px ${FONT}`) {
+    let m = 0;
+    for (const s of d.signals) m = Math.max(m, textW(s.name, font));
+    return clamp(Math.ceil(m + extra), NAME_W, MAX_NAME_W);
+  }
+  const edNameW = (d) => nameW(d, 72, `500 14px ${FONT}`);
+
   // 單張時序圖的完整 SVG（含標題、尺規、訊號名稱），匯出與筆記卡片共用
   function buildExport(d, sw, scale = 1) {
     const W = d.cycles * d.sub * sw + 1;
@@ -494,22 +511,23 @@
     const H = Math.max(rows, 1) * ROW_H;
     const pad = CARD_PAD;
     const titleH = d.title ? CARD_TITLE_H : 0;
-    const w = pad * 2 + NAME_W + W;
+    const NW = nameW(d);
+    const w = pad * 2 + NW + W;
     const h = pad * 2 + titleH + RULER_H + H;
     const top = pad + titleH;
     let nm = '';
     d.signals.forEach((s, i) => {
-      nm += `<text x="${pad + NAME_W - 12}" y="${top + RULER_H + i * ROW_H + ROW_H / 2}" dy="0.35em" ` +
+      nm += `<text x="${pad + NW - 12}" y="${top + RULER_H + i * ROW_H + ROW_H / 2}" dy="0.35em" ` +
         `text-anchor="end" font-size="13" font-weight="600" fill="${INK}">${esc(s.name)}</text>`;
     });
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${r2(w * scale)}" height="${r2(h * scale)}" ` +
       `viewBox="0 0 ${w} ${h}" font-family="${FONT}">` +
       `<defs>${defsSVG()}</defs><rect width="${w}" height="${h}" fill="#ffffff"/>` +
       (d.title ? `<text x="${pad}" y="${pad + 18}" font-size="16" font-weight="700" fill="${INK}">${esc(d.title)}</text>` : '') +
-      `<g transform="translate(${pad + NAME_W},${top})">${rulerSVG(sw * d.sub, d.cycles)}` +
+      `<g transform="translate(${pad + NW},${top})">${rulerSVG(sw * d.sub, d.cycles)}` +
       `<path d="M0 ${RULER_H - 0.5}H${W}" stroke="#d8dee4" stroke-width="1"/></g>` +
       nm +
-      `<g transform="translate(${pad + NAME_W},${top + RULER_H})">${waveSVG(d, sw, W, H, { showSub: ui.showSub })}</g>` +
+      `<g transform="translate(${pad + NW},${top + RULER_H})">${waveSVG(d, sw, W, H, { showSub: ui.showSub })}</g>` +
       '</svg>';
     return { svg, w, h };
   }
@@ -1079,6 +1097,11 @@
 
   function render() {
     if (!doc) return;
+    const nw = edNameW(doc);
+    if (nw !== lastNameW) {
+      lastNameW = nw;
+      document.documentElement.style.setProperty('--name-w', `${nw}px`);
+    }
     const sw = SW();
     const W = slots() * sw + 1;
     const rows = doc.signals.length;
@@ -1523,6 +1546,523 @@
     });
   }
 
+  // ---------- 時序圖範本：AXI4、APB4、PCIe ----------
+  // 波形以「時脈週期」為單位（1 週期 = 2 格，時脈的週期預設 2 格）。
+  // bit 的 w：字串，一個字元一個週期（0、1、z、x）；bus 的 w：[[週期數, 值], ...]，值是 'x'、'z' 或文字。
+  // g：分組（通道）；on：預設勾選
+  // 內建範本只放公開規格的名稱；其他的（例如某個 controller 的腳位）用「匯入範本檔」加進來，見 parseTemplateFile
+  const S = (...p) => p.map(([n, c]) => c.repeat(n)).join('');
+  const tC = (g, n, on = true) => ({ g, n, t: 'c', on });
+  const tB = (g, n, on, w, o) => ({ g, n, t: 'b', on, w, ...o });
+  const tU = (g, n, on, w, o) => ({ g, n, t: 'u', on, w, ...o });
+
+  // AXI 的位址通道（AW 或 AR）：第 s 個週期起 VALID 拉 len 個週期，最後一個週期 READY
+  function axiAddr(ch, units, s, len, addr) {
+    const rest = units - s - len;
+    const pv = (v) => [[s, 'x'], [len, v], [rest, 'x']];
+    return [
+      tB(ch, `${ch}VALID`, true, S([s, '0'], [len, '1'], [rest, '0'])),
+      tB(ch, `${ch}READY`, true, S([s + len - 1, '0'], [1, '1'], [rest, '0'])),
+      tU(ch, `${ch}ID`, false, pv('0')),
+      tU(ch, `${ch}ADDR`, true, pv(addr)),
+      tU(ch, `${ch}LEN`, true, pv('0x3')),
+      tU(ch, `${ch}SIZE`, false, pv('0x2')),
+      tU(ch, `${ch}BURST`, false, pv('INCR')),
+      tB(ch, `${ch}LOCK`, false, S([s, 'x'], [len, '0'], [rest, 'x'])),
+      tU(ch, `${ch}CACHE`, false, pv('0x0')),
+      tU(ch, `${ch}PROT`, false, pv('0x0')),
+      tU(ch, `${ch}QOS`, false, pv('0x0')),
+      tU(ch, `${ch}REGION`, false, pv('0x0')),
+      tU(ch, `${ch}USER`, false, pv('0')),
+    ];
+  }
+
+  const TEMPLATES = [
+    {
+      id: 'axi4w', cat: 'AMBA', name: 'AXI4 寫入', title: 'AXI4 寫入（INCR，4 拍）', units: 12, prefix: 'axi',
+      note: 'AW 交握後送 4 拍資料（WREADY 中間停一拍），最後由 B 通道回應。',
+      sigs: [
+        tC('全域', 'ACLK'),
+        tB('全域', 'ARESETn', false, S([1, '0'], [11, '1'])),
+        ...axiAddr('AW', 12, 1, 2, '0x1000'),
+        tB('W', 'WVALID', true, S([3, '0'], [5, '1'], [4, '0'])),
+        tB('W', 'WREADY', true, S([3, '0'], [2, '1'], [1, '0'], [2, '1'], [4, '0'])),
+        tU('W', 'WDATA', true, [[3, 'x'], [1, 'D0'], [1, 'D1'], [2, 'D2'], [1, 'D3'], [4, 'x']]),
+        tU('W', 'WSTRB', true, [[3, 'x'], [5, '0xF'], [4, 'x']]),
+        tB('W', 'WLAST', true, S([7, '0'], [1, '1'], [4, '0'])),
+        tU('W', 'WUSER', false, [[3, 'x'], [5, '0'], [4, 'x']]),
+        tB('B', 'BVALID', true, S([9, '0'], [2, '1'], [1, '0'])),
+        tB('B', 'BREADY', true, S([10, '0'], [1, '1'], [1, '0'])),
+        tU('B', 'BID', false, [[9, 'x'], [2, '0'], [1, 'x']]),
+        tU('B', 'BRESP', true, [[9, 'x'], [2, 'OKAY'], [1, 'x']]),
+        tU('B', 'BUSER', false, [[9, 'x'], [2, '0'], [1, 'x']]),
+      ],
+    },
+    {
+      id: 'axi4r', cat: 'AMBA', name: 'AXI4 讀取', title: 'AXI4 讀取（INCR，4 拍）', units: 12, prefix: 'axi',
+      note: 'AR 交握後回 4 拍資料（RREADY 中間停一拍），RLAST 標最後一拍。',
+      sigs: [
+        tC('全域', 'ACLK'),
+        tB('全域', 'ARESETn', false, S([1, '0'], [11, '1'])),
+        ...axiAddr('AR', 12, 1, 2, '0x2000'),
+        tB('R', 'RVALID', true, S([4, '0'], [5, '1'], [3, '0'])),
+        tB('R', 'RREADY', true, S([4, '0'], [2, '1'], [1, '0'], [2, '1'], [3, '0'])),
+        tU('R', 'RID', false, [[4, 'x'], [5, '0'], [3, 'x']]),
+        tU('R', 'RDATA', true, [[4, 'x'], [1, 'D0'], [1, 'D1'], [2, 'D2'], [1, 'D3'], [3, 'x']]),
+        tU('R', 'RRESP', true, [[4, 'x'], [5, 'OKAY'], [3, 'x']]),
+        tB('R', 'RLAST', true, S([8, '0'], [1, '1'], [3, '0'])),
+        tU('R', 'RUSER', false, [[4, 'x'], [5, '0'], [3, 'x']]),
+      ],
+    },
+    {
+      id: 'apb4', cat: 'AMBA', name: 'APB4', title: 'APB4 寫入與讀取', units: 8, prefix: 'apb',
+      note: '先寫（從端多等一個週期：PREADY 晚一拍拉起），再讀。每筆都是先 setup（PSEL），下一個週期 access（PENABLE）。',
+      sigs: [
+        tC('全域', 'PCLK'),
+        tB('全域', 'PRESETn', false, S([8, '1'])),
+        tB('主端送出', 'PSEL', true, S([1, '0'], [3, '1'], [1, '0'], [2, '1'], [1, '0'])),
+        tB('主端送出', 'PENABLE', true, S([2, '0'], [2, '1'], [2, '0'], [1, '1'], [1, '0'])),
+        tB('主端送出', 'PWRITE', true, S([1, 'x'], [3, '1'], [1, 'x'], [2, '0'], [1, 'x'])),
+        tU('主端送出', 'PADDR', true, [[1, 'x'], [3, '0x04'], [1, 'x'], [2, '0x08'], [1, 'x']]),
+        tU('主端送出', 'PPROT', false, [[1, 'x'], [3, '0x0'], [1, 'x'], [2, '0x0'], [1, 'x']]),
+        tU('主端送出', 'PWDATA', true, [[1, 'x'], [3, 'D1'], [4, 'x']]),
+        tU('主端送出', 'PSTRB', false, [[1, 'x'], [3, '0xF'], [1, 'x'], [2, '0x0'], [1, 'x']]),
+        tB('從端回應', 'PREADY', true, S([3, '0'], [1, '1'], [2, '0'], [1, '1'], [1, '0'])),
+        tU('從端回應', 'PRDATA', true, [[6, 'x'], [1, 'D2'], [1, 'x']]),
+        tB('從端回應', 'PSLVERR', false, S([8, '0'])),
+      ],
+    },
+    {
+      id: 'pcie-up', cat: 'PCIe', name: '上電到 link up', title: 'PCIe 上電到 link up（時間不照比例）', units: 24,
+      note: '時間不照比例。CEM：電源穩定到 PERST# 放開至少 100 ms，REFCLK 穩定到 PERST# 放開至少 100 µs。' +
+        'CLKREQ# 由卡拉低，向平台要 REFCLK；WAKE# 是卡用來要求喚醒的，正常上電時維持高電位。' +
+        'PERST# 放開後 LTSSM 從 Detect 開始訓練；LinkUp 在進 L0 時設為 1（spec 4.2.7.5），' +
+        'DL_Up 是資料鏈路層進到 DL_Active、可以開始送 TLP。',
+      sigs: [
+        tB('插槽', '+3.3V', true, S([1, '0'], [23, '1'])),
+        tB('插槽', 'CLKREQ#', true, S([2, '1'], [22, '0'])),
+        tU('插槽', 'REFCLK', true, [[3, 'x'], [21, '100 MHz 穩定']]),
+        tB('插槽', 'PERST#', true, S([7, '0'], [17, '1'])),
+        tB('插槽', 'WAKE#', true, S([24, '1'])),
+        tU('鏈路', 'LTSSM', true, [[7, 'x'], [2, 'Detect.Quiet'], [2, 'Detect.Active'], [3, 'Polling.Active'],
+          [3, 'Polling.Config'], [2, 'Config.*'], [2, 'Config.Idle'], [3, 'L0']]),
+        tB('鏈路', 'LinkUp', true, S([21, '0'], [3, '1'])),
+        tB('鏈路', 'DL_Up', true, S([23, '0'], [1, '1'])),
+      ],
+    },
+    {
+      id: 'pcie-pipe', cat: 'PCIe', name: 'PIPE：偵測接收端、P1→P0', title: 'PIPE：偵測接收端與 P1→P0', units: 20,
+      note: 'PIPE 規格的訊號名稱。在 P1 偵測接收端：TxDetectRx 拉起，PHY 回一拍 PhyStatus，' +
+        'RxStatus = 011 表示有接收端；接著換到 P0，PHY 完成時再回一拍 PhyStatus，然後開始送 TS1。時間不照比例。',
+      sigs: [
+        tC('時脈', 'PCLK'),
+        tU('MAC 送出', 'Rate', false, [[20, 'Gen1']]),
+        tU('MAC 送出', 'PowerDown', true, [[8, 'P1'], [12, 'P0']]),
+        tB('MAC 送出', 'TxDetectRx/Loopback', true, S([2, '0'], [3, '1'], [15, '0'])),
+        tB('MAC 送出', 'TxElecIdle', true, S([13, '1'], [7, '0'])),
+        tB('MAC 送出', 'TxDataValid', false, S([13, '0'], [7, '1'])),
+        tU('MAC 送出', 'TxData', true, [[13, 'x'], [7, 'TS1']]),
+        tB('PHY 回應', 'PhyStatus', true, S([4, '0'], [1, '1'], [6, '0'], [1, '1'], [8, '0'])),
+        tU('PHY 回應', 'RxStatus', true, [[4, '000'], [1, '011'], [15, '000']]),
+        tB('PHY 回應', 'RxElecIdle', true, S([15, '1'], [5, '0'])),
+        tB('PHY 回應', 'RxValid', true, S([16, '0'], [4, '1'])),
+        tU('PHY 回應', 'RxData', true, [[16, 'x'], [4, 'TS1']]),
+      ],
+    },
+  ];
+
+  // 名稱前綴：AXI、APB 可以自訂前綴（例如 s_axi_）；套了前綴就改成小寫。
+  // 範本檔可以加前綴的快速選項：for 是範本種類（axi、apb），omit 是這組介面沒有的訊號（標準名稱結尾相符的不能勾）
+  const PREFIX_OK = /^[A-Za-z0-9_]*$/;
+  const tplName = (s, prefix) => (prefix ? prefix + s.n.toLowerCase() : s.n);
+
+  // ---------- 匯入的範本檔 ----------
+  // 存在這台裝置的 IndexedDB（鍵 templates），不會跟著網站公開。同名的範本組再匯入一次就取代。
+  const TPL_KEY = 'templates';
+  const TPL_KINDS = ['axi', 'apb'];
+  let tplUser = []; // [{ name, at, prefixes: [{ for, prefix, label, tip, omit }], templates: [內建範本的格式] }]
+  let tplUserLoaded = null;
+
+  function loadUserTemplates() {
+    if (!tplUserLoaded) {
+      tplUserLoaded = (async () => {
+        try {
+          if (!idb && typeof indexedDB !== 'undefined') idb = await idbOpen();
+          const v = idb ? await idbGet(TPL_KEY) : null;
+          if (Array.isArray(v)) tplUser = v.filter((x) => x && Array.isArray(x.templates) && Array.isArray(x.prefixes));
+        } catch (e) {
+          console.warn('範本讀不到', e);
+        }
+      })();
+    }
+    return tplUserLoaded;
+  }
+
+  const allTemplates = () => [...TEMPLATES, ...tplUser.flatMap((x) => x.templates)];
+  // 某種範本可用的前綴快速選項（同一個前綴只留第一個）
+  function prefixPresets(kind) {
+    const out = [];
+    for (const x of tplUser) for (const p of x.prefixes) {
+      if (p.for === kind && !out.some((q) => q.prefix === p.prefix)) out.push(p);
+    }
+    return out;
+  }
+
+  // 範本檔（JSON）→ 內建範本的格式。格式寫在 README 的「範本檔」。出錯就丟出看得懂的訊息。
+  function parseTemplateFile(text, fileName) {
+    const str = (v, max = 200) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+    let j;
+    try {
+      j = JSON.parse(text);
+    } catch {
+      throw new Error('不是 JSON 檔');
+    }
+    if (!j || typeof j !== 'object' || j.format !== 'timingpad-templates') {
+      if (j && typeof j === 'object' && (Array.isArray(j.items) || Array.isArray(j.strokes))) throw new Error('這是筆記檔，不是範本檔');
+      throw new Error('不是 TimingPad 的範本檔（要有 "format": "timingpad-templates"）');
+    }
+    const setName = str(j.name, 60) || String(fileName || '').replace(/\.json$/i, '').slice(0, 60) || '匯入的範本';
+    const templates = [];
+    (Array.isArray(j.templates) ? j.templates : []).slice(0, 200).forEach((t, ti) => {
+      const where = `第 ${ti + 1} 個範本`;
+      if (!t || typeof t !== 'object') throw new Error(`${where}格式不對`);
+      const units = Math.round(Number(t.cycles));
+      if (!(units >= 1 && units <= 256)) throw new Error(`${where}的 cycles 要是 1～256 的整數`);
+      const sigs = [];
+      (Array.isArray(t.signals) ? t.signals : []).slice(0, 300).forEach((s, si) => {
+        if (!s || typeof s !== 'object') throw new Error(`${where}第 ${si + 1} 條訊號格式不對`);
+        const n = str(s.name, 80);
+        if (!n) throw new Error(`${where}第 ${si + 1} 條訊號沒有 name`);
+        const g = str(s.group, 40) || '訊號';
+        const on = s.on !== false;
+        if (s.type === 'clock') {
+          sigs.push({ g, n, t: 'c', on });
+        } else if (s.type === 'bit') {
+          let w = String(s.wave ?? '').toLowerCase().replace(/\s+/g, '');
+          if (/[^01zx]/.test(w)) throw new Error(`「${n}」的 wave 只能用 0、1、z、x`);
+          if (!w) w = '0';
+          w = w.length >= units ? w.slice(0, units) : w + w.slice(-1).repeat(units - w.length);
+          sigs.push({ g, n, t: 'b', on, w });
+        } else if (s.type === 'bus') {
+          const w = [];
+          let tot = 0;
+          for (const p of Array.isArray(s.wave) ? s.wave : []) {
+            const len = Array.isArray(p) ? Math.round(Number(p[0])) : NaN;
+            if (!(len >= 1)) throw new Error(`「${n}」的 wave 每一段要寫成 [週期數, "值"]`);
+            const take = Math.min(len, units - tot);
+            if (take <= 0) break;
+            w.push([take, String(p[1] ?? '').trim().slice(0, 60) || 'x']);
+            tot += take;
+          }
+          if (!w.length) w.push([units, 'x']);
+          else if (tot < units) w[w.length - 1][0] += units - tot;
+          sigs.push({ g, n, t: 'u', on, w });
+        } else {
+          throw new Error(`「${n}」的 type 要是 clock、bit 或 bus`);
+        }
+      });
+      if (!sigs.length) throw new Error(`${where}沒有訊號`);
+      const name = str(t.name, 40) || `範本 ${ti + 1}`;
+      templates.push({
+        id: `u:${setName}:${ti}`, cat: str(t.category, 30) || setName, name, title: str(t.title, 80) || name,
+        units, note: str(t.note, 1000), prefix: TPL_KINDS.includes(t.prefixKind) ? t.prefixKind : '', sigs,
+      });
+    });
+    const prefixes = (Array.isArray(j.prefixes) ? j.prefixes : []).slice(0, 20).filter((p) => p && typeof p === 'object')
+      .map((p) => ({
+        for: TPL_KINDS.includes(p.for) ? p.for : '', prefix: typeof p.prefix === 'string' ? p.prefix.trim() : '',
+        label: str(p.label, 30), tip: str(p.tip, 200),
+        omit: (Array.isArray(p.omit) ? p.omit : []).map((o) => str(o, 30).toUpperCase()).filter(Boolean).slice(0, 20),
+      }))
+      .filter((p) => p.for && p.prefix && PREFIX_OK.test(p.prefix))
+      .map((p) => ({ ...p, label: p.label || p.prefix }));
+    if (!templates.length && !prefixes.length) throw new Error('範本檔裡沒有範本，也沒有前綴選項');
+    return { name: setName, at: Date.now(), prefixes, templates };
+  }
+
+  async function saveUserTemplates() {
+    await idbTx([[TPL_KEY, tplUser]]);
+  }
+
+  // 讀進選到的範本檔；回傳 { added: [範本組], errors: ['檔名：原因'] }
+  async function importTemplateFiles(files) {
+    const added = [];
+    const errors = [];
+    for (const f of files) {
+      try {
+        const set = parseTemplateFile(await f.text(), f.name);
+        const i = tplUser.findIndex((x) => x.name === set.name);
+        if (i >= 0) tplUser[i] = set;
+        else tplUser.push(set);
+        added.push(set);
+      } catch (e) {
+        errors.push(`${f.name}：${e.message}`);
+      }
+    }
+    if (added.length) {
+      try {
+        await saveUserTemplates();
+      } catch (e) {
+        errors.push(`存不起來：${e.message}。這次匯入的範本關掉 App 後就不見了`);
+      }
+    }
+    return { added, errors };
+  }
+
+  // 剛插入、還沒動過的時序圖（只有 CLK、SIG1 這類預設訊號）：範本直接取代
+  function isBlankDoc(d) {
+    return !d.title && d.signals.length <= 2 && d.signals.every((s) =>
+      (s.type === 'clock' && /^CLK\d*$/.test(s.name)) ||
+      (s.type === 'bit' && /^SIG\d*$/.test(s.name) && s.v.every((x) => x === '0')) ||
+      (s.type === 'bus' && /^BUS\d*$/.test(s.name) && s.segs.length === 1 && !s.segs[0].v));
+  }
+
+  // per：一個時脈週期是幾個細分格；n：整條的細分格數
+  function tplSignal(s, prefix, per, n) {
+    const name = tplName(s, prefix);
+    if (s.t === 'c') return { id: uid(), type: 'clock', name, color: '#1f6feb', period: 2, duty: 50, offset: 0, arrow: 'rise' };
+    if (s.t === 'b') {
+      const v = [];
+      for (const ch of s.w) for (let k = 0; k < per; k++) v.push(BIT_VALUES.includes(ch) ? ch : 'x');
+      return { id: uid(), type: 'bit', name, color: INK, v: fitLen(v, n, '0') };
+    }
+    const segs = [];
+    let pos = 0;
+    for (const [len, val] of s.w) {
+      const k = val === 'x' || val === 'z' ? val : 'v';
+      segs.push({ s: pos, e: pos + len * per, k, v: k === 'v' ? val : '' });
+      pos += len * per;
+    }
+    return { id: uid(), type: 'bus', name, color: '#1a7f37', segs: fixSegs(segs, n) };
+  }
+
+  function applyTemplate(tp, picked, prefix, replace) {
+    clearSeg(true);
+    const cells = tp.units * 2;
+    let first = null;
+    commit(() => {
+      if (replace) {
+        doc.signals = [];
+        doc.cycles = cells;
+        doc.title = tp.title;
+      } else if (doc.cycles < cells) {
+        resampleDoc(doc, cells, doc.sub);
+      }
+      const per = 2 * doc.sub;
+      const n = doc.cycles * doc.sub;
+      const sigs = picked.map((s) => tplSignal(s, prefix, per, n));
+      doc.signals.push(...sigs);
+      first = sigs[0].id;
+      ui.sel = first;
+    });
+    flash(`已放入 ${picked.length} 條訊號。不要的訊號點名稱，在對話框按「刪除」。`, 6000);
+    requestAnimationFrame(() => names.querySelector('.sel')?.scrollIntoView({ block: 'nearest' }));
+  }
+
+  let tplLast = { id: 'axi4w', prefix: '' };
+
+  async function openTemplateDialog() {
+    if (!isEditing()) return;
+    clearSeg(true);
+    await loadUserTemplates();
+    if (!isEditing()) return;
+    let tp = allTemplates().find((t) => t.id === tplLast.id) || TEMPLATES[0];
+    let prefix = tplLast.prefix;
+    let checks = [];
+    const blank = isBlankDoc(doc);
+    const hasClock = doc.signals.some((s) => s.type === 'clock');
+    const pre = () => (tp.prefix ? prefix : '');
+    const preset = () => (pre() ? prefixPresets(tp.prefix).find((p) => p.prefix === pre()) : null);
+    const off = (s) => {
+      const p = preset();
+      return !!p && p.omit.some((o) => s.n.toUpperCase().endsWith(o));
+    };
+    // 預設勾「常用」；要接在已經有時脈的時序圖後面時，範本的時脈預設不勾
+    const resetChecks = () => {
+      checks = tp.sigs.map((s) => s.on && !off(s) && !(s.t === 'c' && hasClock && !blank));
+    };
+    let root = null;
+
+    // 範本按鈕（內建＋匯入的）與匯入的範本組清單；匯入、移除後重畫
+    const renderPick = () => {
+      const list = allTemplates();
+      const cats = [...new Set(list.map((t) => t.cat))];
+      root.querySelector('#tplPick').innerHTML = cats.map((c) => `<div class="tpl-cat"><span>${esc(c)}</span>` +
+        list.filter((t) => t.cat === c).map((t) => `<button type="button" data-tpl="${esc(t.id)}">${esc(t.name)}</button>`).join('') +
+        '</div>').join('');
+      root.querySelector('#tplSets').innerHTML = tplUser.map((x, i) =>
+        `<span class="tpl-set">${esc(x.name)}<span class="muted">（${x.templates.length} 個範本` +
+        `${x.prefixes.length ? `、${x.prefixes.length} 個前綴` : ''}）</span>` +
+        `<button type="button" data-del-set="${i}" title="從這台裝置移除這組範本">移除</button></span>`).join('');
+    };
+
+    const renderList = () => {
+      const groups = [];
+      tp.sigs.forEach((s, i) => {
+        let g = groups.find((x) => x.g === s.g);
+        if (!g) groups.push((g = { g: s.g, idx: [] }));
+        g.idx.push(i);
+      });
+      root.querySelector('#tplList').innerHTML = groups.map((g, gi) =>
+        `<fieldset class="tpl-grp"><legend><label class="check"><input type="checkbox" data-grp="${gi}"> ${esc(g.g)}</label></legend>` +
+        g.idx.map((i) => {
+          const s = tp.sigs[i];
+          const dis = off(s);
+          return `<label class="check${dis ? ' dis' : ''}"><input type="checkbox" data-i="${i}"` +
+            `${checks[i] && !dis ? ' checked' : ''}${dis ? ' disabled' : ''}><code>${esc(tplName(s, pre()))}</code>` +
+            `${dis ? '<span class="muted">（這組介面沒有）</span>' : ''}</label>`;
+        }).join('') + '</fieldset>').join('');
+      root._groups = groups;
+      syncGroups();
+    };
+
+    const syncGroups = () => {
+      for (const [gi, g] of root._groups.entries()) {
+        const en = g.idx.filter((i) => !off(tp.sigs[i]));
+        const on = en.filter((i) => checks[i]).length;
+        const box = root.querySelector(`[data-grp="${gi}"]`);
+        box.checked = en.length > 0 && on === en.length;
+        box.indeterminate = on > 0 && on < en.length;
+        box.disabled = !en.length;
+      }
+      const n = tp.sigs.filter((s, i) => checks[i] && !off(s)).length;
+      root.querySelector('#tplCount').textContent = `已勾 ${n} 條`;
+    };
+
+    const renderAll = () => {
+      root.querySelectorAll('[data-tpl]').forEach((b) => b.classList.toggle('on', b.dataset.tpl === tp.id));
+      root.querySelector('#tplNote').textContent = tp.note;
+      const pr = root.querySelector('#tplPrefix');
+      pr.hidden = !tp.prefix;
+      const presets = tp.prefix ? prefixPresets(tp.prefix) : [];
+      pr.querySelector('#tplPresets').innerHTML = presets.map((p) =>
+        `<button type="button" data-pre="${esc(p.prefix)}"${p.tip ? ` title="${esc(p.tip)}"` : ''}>${esc(p.label)}</button>`).join('');
+      pr.querySelectorAll('[data-pre]').forEach((b) => b.classList.toggle('on', b.dataset.pre === prefix));
+      const custom = pr.querySelector('#tplPre');
+      if (document.activeElement !== custom) custom.value = prefix === '' || presets.some((p) => p.prefix === prefix) ? '' : prefix;
+      renderList();
+    };
+
+    const setPrefix = (p) => {
+      prefix = p;
+      tplLast.prefix = p;
+      tp.sigs.forEach((s, i) => { if (off(s)) checks[i] = false; });
+      renderAll();
+    };
+
+    resetChecks();
+    dlg.classList.add('wide');
+    openDialog({
+      title: '時序圖範本',
+      html: `<div class="tpl-pick" id="tplPick"></div>
+        <div class="tpl-file"><button type="button" id="tplImport">匯入範本檔</button><span id="tplSets"></span>
+          <input type="file" id="tplFile" accept="application/json,.json" multiple hidden></div>
+        <div class="muted small" id="tplNote"></div>
+        <div class="tpl-prefix" id="tplPrefix"><span class="muted">名稱</span>
+          <button type="button" data-pre="">標準（大寫）</button><span id="tplPresets"></span>
+          <input id="tplPre" type="text" placeholder="自訂前綴，例如 s_axi_" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
+        <div class="tpl-bar"><button type="button" data-sel="on">常用</button><button type="button" data-sel="all">全選</button>
+          <button type="button" data-sel="none">全不選</button><span class="muted" id="tplCount"></span></div>
+        <div class="tpl-list" id="tplList"></div>
+        <div class="tpl-place">
+          <label class="check"><input type="radio" name="tplPlace" value="replace"${blank ? ' checked' : ''}> 取代目前的訊號</label>
+          <label class="check"><input type="radio" name="tplPlace" value="append"${blank ? '' : ' checked'}> 接在目前的訊號後面</label>
+        </div>`,
+      init: (r) => {
+        root = r;
+        const pick = (t) => {
+          tp = t;
+          tplLast.id = tp.id;
+          resetChecks();
+          renderAll();
+        };
+        r.addEventListener('click', async (e) => {
+          const tb = e.target.closest('[data-tpl]');
+          if (tb) {
+            const t = allTemplates().find((x) => x.id === tb.dataset.tpl);
+            if (t) pick(t);
+            return;
+          }
+          const pb = e.target.closest('[data-pre]');
+          if (pb) {
+            setPrefix(pb.dataset.pre);
+            return;
+          }
+          const db = e.target.closest('[data-del-set]');
+          if (db) {
+            const set = tplUser[Number(db.dataset.delSet)];
+            if (!set || !confirm(`從這台裝置移除「${set.name}」這組範本？範本檔本身不受影響，之後可以再匯入。`)) return;
+            tplUser = tplUser.filter((x) => x !== set);
+            try {
+              await saveUserTemplates();
+            } catch (err) {
+              alert(`存不起來：${err.message}`);
+            }
+            renderPick();
+            pick(allTemplates().find((x) => x.id === tp.id) || TEMPLATES[0]);
+          }
+        });
+        // iPad 的檔案選擇要在點按的當下打開，所以 input 放在對話框裡、直接 click()
+        r.querySelector('#tplImport').addEventListener('click', () => r.querySelector('#tplFile').click());
+        r.querySelector('#tplFile').addEventListener('change', async (e) => {
+          const files = [...e.target.files];
+          e.target.value = '';
+          if (!files.length) return;
+          const { added, errors } = await importTemplateFiles(files);
+          renderPick();
+          const first = added.find((x) => x.templates.length)?.templates[0];
+          pick(first ? allTemplates().find((x) => x.id === first.id) : allTemplates().find((x) => x.id === tp.id) || TEMPLATES[0]);
+          if (added.length) {
+            const n = added.reduce((a, x) => a + x.templates.length, 0);
+            flash(`已匯入${added.map((x) => `「${x.name}」`).join('、')}：${n} 個範本。存在這台裝置，下次打開還在。`, 6000);
+          }
+          if (errors.length) alert(`有檔案沒匯入：\n${errors.join('\n')}`);
+        });
+        r.querySelector('#tplPre').addEventListener('input', (e) => {
+          const v = e.target.value.trim();
+          if (PREFIX_OK.test(v)) setPrefix(v);
+        });
+        r.querySelectorAll('[data-sel]').forEach((b) => b.addEventListener('click', () => {
+          const m = b.dataset.sel;
+          if (m === 'on') resetChecks();
+          else checks = tp.sigs.map((s) => m === 'all' && !off(s));
+          renderList();
+        }));
+        r.querySelector('#tplList').addEventListener('change', (e) => {
+          const el = e.target;
+          if (el.dataset.i !== undefined) checks[Number(el.dataset.i)] = el.checked;
+          else if (el.dataset.grp !== undefined) {
+            for (const i of root._groups[Number(el.dataset.grp)].idx) if (!off(tp.sigs[i])) checks[i] = el.checked;
+            renderList();
+            return;
+          }
+          syncGroups();
+        });
+        renderPick();
+        renderAll();
+      },
+      onClose: () => dlg.classList.remove('wide'),
+      actions: [
+        { label: '取消' },
+        {
+          label: '放進來',
+          primary: true,
+          cls: 'primary',
+          run: (r) => {
+            const picked = tp.sigs.filter((s, i) => checks[i] && !off(s));
+            if (!picked.length) {
+              alert('至少勾一條訊號。');
+              return false;
+            }
+            const replace = r.querySelector('input[name="tplPlace"]:checked').value === 'replace';
+            applyTemplate(tp, picked, pre(), replace);
+            return true;
+          },
+        },
+      ],
+    });
+  }
+
   function openSettings() {
     openDialog({
       title: '時序圖設定',
@@ -1777,7 +2317,7 @@
   // 讓某個細分格位置停在 clientX 底下
   function keepAnchor(anchor, clientX) {
     const br = board.getBoundingClientRect();
-    board.scrollLeft = anchor * SW() - (clientX - br.left - NAME_W);
+    board.scrollLeft = anchor * SW() - (clientX - br.left - edNameW(doc));
   }
 
   function startGesture() {
@@ -1806,7 +2346,8 @@
 
   function zoomCenter(factor) {
     const br = board.getBoundingClientRect();
-    zoomAt(br.left + NAME_W + (br.width - NAME_W) / 2, factor);
+    const nw = edNameW(doc);
+    zoomAt(br.left + nw + (br.width - nw) / 2, factor);
   }
 
   wave.addEventListener('pointerdown', (e) => {
@@ -1918,6 +2459,7 @@
 
   // ---------- 編輯器工具列 ----------
   document.querySelectorAll('[data-add]').forEach((b) => b.addEventListener('click', () => addSignal(b.dataset.add)));
+  $('#tplBtn').addEventListener('click', openTemplateDialog);
   document.querySelectorAll('#tools [data-tool]').forEach((b) => b.addEventListener('click', () => setTool(b.dataset.tool)));
   document.querySelectorAll('#subSeg [data-sub]').forEach((b) => b.addEventListener('click', () => setSub(Number(b.dataset.sub))));
   $('#undoBtn').addEventListener('click', undo);
@@ -3359,7 +3901,7 @@
       // 3. 再小：小按鈕放在卡片左邊外面（卡片多半上下排，放上面會蓋到上一張）。
       const cellTop = titled ? CARD_PAD + CARD_TITLE_H : 0;
       const cellH = (titled ? RULER_H : CARD_PAD + RULER_H) * k;
-      const cellW = (CARD_PAD + NAME_W) * k;
+      const cellW = (CARD_PAD + nameW(it.doc)) * k;
       let r = null;
       if (cellH + 4 >= BADGE_H && cellW >= BADGE_W + CARD_PAD * k + 8) {
         r = { x: sx0 + CARD_PAD * k, y: sy0 + cellTop * k + cellH / 2 - BADGE_H / 2, w: BADGE_W, h: BADGE_H };
