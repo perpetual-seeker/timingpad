@@ -22,7 +22,7 @@
 'use strict';
 (() => {
   // ---------- 常數 ----------
-  const APP_VERSION = '0.19.0';
+  const APP_VERSION = '0.20.0';
   const NB_KEY = 'timingpad.notebook.v2';
   const UI_KEY = 'timingpad.ui.v2';
   const OLD_DOC_KEY = 'timingpad.doc.v1';
@@ -7989,7 +7989,6 @@
     $('#addImage').addEventListener('click', (e) => openImageMenu(e.currentTarget));
     $('#addShape').addEventListener('click', (e) => openShapeGallery(e.currentTarget));
     $('#addSticky').addEventListener('click', () => insertShape('sticky'));
-    $('#addText').addEventListener('click', () => insertShape('text'));
     $('#arrowBtn').addEventListener('click', () => setMode(ui.mode === 'arrow' ? 'select' : 'arrow'));
     $('#titleBtn').addEventListener('click', openMenu);
     $('#shareBtn').addEventListener('click', (e) => openShareMenu(e.currentTarget));
