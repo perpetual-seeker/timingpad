@@ -22,7 +22,7 @@
 'use strict';
 (() => {
   // ---------- 常數 ----------
-  const APP_VERSION = '0.17.1';
+  const APP_VERSION = '0.18.0';
   const NB_KEY = 'timingpad.notebook.v2';
   const UI_KEY = 'timingpad.ui.v2';
   const OLD_DOC_KEY = 'timingpad.doc.v1';
@@ -580,7 +580,8 @@
     pen: { c: '#1d2b3a', s: 2 },   // 每支筆各自記得顏色與粗細（s 是 SK_SIZES 的索引）
     mono: { c: '#1d2b3a', s: 2 },
     hl: { c: '#f5c400', s: 2 },
-    eraser: { m: 'pixel', s: 2 },  // m：'pixel' 像素橡皮擦（擦掉碰到的部分）｜'object' 物件橡皮擦（整條刪除）
+    eraser: { m: 'object', s: 2 },  // m：'pixel' 像素橡皮擦（擦掉碰到的部分）｜'object' 物件橡皮擦（整條刪除）
+    eraserBack: true,      // 橡皮擦停用約 2 秒就換回上一支筆
     penOnly: false,
     penSeen: false,
     predict: true,         // 筆尖預測：墨水往前多畫一小段，補上畫面延遲
@@ -622,12 +623,14 @@
       if (['pen', 'mono', 'hl', 'eraser', 'lasso'].includes(o.skTool)) ui.skTool = o.skTool;
       // 0.6 以前粗細只有三種（索引 0～2），對應到現在五種的 1～3，畫出來一樣粗
       const oldSize = (v) => ([0, 1, 2].includes(v) ? v + 1 : null);
-      const size = (v) => (o.sv === 2 ? ([0, 1, 2, 3, 4].includes(v) ? v : null) : oldSize(v));
+      const size = (v) => (o.sv >= 2 ? ([0, 1, 2, 3, 4].includes(v) ? v : null) : oldSize(v));
       for (const t of ['pen', 'mono', 'hl']) {
         if (o[t] && HEX.test(o[t].c)) ui[t].c = o[t].c;
         if (o[t] && size(o[t].s) !== null) ui[t].s = size(o[t].s);
       }
-      if (o.eraser && ['pixel', 'object'].includes(o.eraser.m)) ui.eraser.m = o.eraser.m;
+      // 0.17 以前預設是像素橡皮擦，存下來的多半只是預設值：從 0.18（設定版本 3）起才沿用
+      if (o.sv >= 3 && o.eraser && ['pixel', 'object'].includes(o.eraser.m)) ui.eraser.m = o.eraser.m;
+      if (typeof o.eraserBack === 'boolean') ui.eraserBack = o.eraserBack;
       if (o.eraser && [0, 1, 2, 3, 4].includes(o.eraser.s)) ui.eraser.s = o.eraser.s;
       if (HEX.test(o.skColor)) ui.pen.c = o.skColor;          // 舊版只有一組顏色與粗細
       if (oldSize(o.skSize) !== null) ui.pen.s = oldSize(o.skSize);
@@ -652,7 +655,7 @@
         skTool: ui.skTool,
         arrowHd: ui.arrowHd,
         arrowRt: ui.arrowRt,
-        sv: 2,
+        sv: 3,
         pen: ui.pen,
         mono: ui.mono,
         hl: ui.hl,
@@ -662,6 +665,7 @@
         predict: ui.predict,
         smooth: ui.smooth,
         shapeSnap: ui.shapeSnap,
+        eraserBack: ui.eraserBack,
         snapHint: ui.snapHint,
         grid: ui.grid,
         view: ui.view,
@@ -7484,7 +7488,43 @@
   }
 
   // 選工具時順便打開畫筆
+  // 橡皮擦用完自動換回上一支筆：選了橡皮擦以後，畫布上沒有手指、Pencil 碰著，也沒開選單，
+  // 超過 ERASER_BACK_MS 就換回去。擦的時候、捲動或縮放時、開著橡皮擦的選單時都不算
+  const ERASER_BACK_MS = 2000;
+  let ebPrev = 'pen';
+  let ebTimer = 0;
+  const ebDown = new Set();
+
+  function ebArm() {
+    clearTimeout(ebTimer);
+    if (!ui.eraserBack || ui.mode !== 'draw' || ui.skTool !== 'eraser') return;
+    ebTimer = setTimeout(ebFire, ERASER_BACK_MS);
+  }
+
+  function ebFire() {
+    if (!ui.eraserBack || ui.mode !== 'draw' || ui.skTool !== 'eraser') return;
+    if (act || ebDown.size || !pop.hidden || galleryOpen || isEditing()) {
+      ebArm();
+      return;
+    }
+    const t = ebPrev;
+    setSkTool(t);
+    flash(`已換回${TOOL_NAME[t]}`, 1500);
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    ebDown.add(e.pointerId);
+    clearTimeout(ebTimer);
+  }, true);
+  for (const type of ['pointerup', 'pointercancel']) {
+    window.addEventListener(type, (e) => {
+      if (!ebDown.delete(e.pointerId)) return;
+      if (!ebDown.size) ebArm();
+    }, true);
+  }
+
   function setSkTool(t) {
+    if (t === 'eraser' && ui.skTool !== 'eraser') ebPrev = ['pen', 'mono', 'hl', 'lasso'].includes(ui.skTool) ? ui.skTool : 'pen';
     if (t !== ui.skTool || ui.mode !== 'draw') lasso = null;
     ui.skTool = t;
     if (t !== 'eraser') hover = null;
@@ -7494,6 +7534,8 @@
     renderRail();
     updateHint();
     scheduleDraw();
+    if (t === 'eraser') ebArm();
+    else clearTimeout(ebTimer);
   }
 
   // 改目前這支筆的顏色或粗細；選到橡皮擦時改回筆
@@ -7623,6 +7665,18 @@
           ui.penOnly = !ui.penOnly;
           saveUI();
           b.querySelector('.switch').classList.toggle('on', ui.penOnly);
+        },
+      },
+      {
+        label: '橡皮擦用完自動換回上一支筆（約 2 秒）',
+        sw: ui.eraserBack,
+        keep: true,
+        run: (b) => {
+          ui.eraserBack = !ui.eraserBack;
+          saveUI();
+          b.querySelector('.switch').classList.toggle('on', ui.eraserBack);
+          if (ui.eraserBack) ebArm();
+          else clearTimeout(ebTimer);
         },
       },
       {
