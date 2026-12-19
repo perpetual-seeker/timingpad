@@ -493,6 +493,25 @@ body.editing #editor { display: flex; }
 }
 .doc-title:hover { background: var(--chrome-2); }
 
+/* BUS 選取列：高度固定，選取前後版面不會跳動（點兩下時第二下才不會點到別列） */
+#propBar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  min-height: 46px;
+  padding: 5px 10px;
+  background: #f4f6f8;
+  border-bottom: 1px solid var(--line);
+}
+#propBar .pb-tip { font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#propBar .pb-ed { display: none; flex: 1; align-items: center; gap: 6px; min-width: 0; }
+#propBar.on { background: #eaf2ff; }
+#propBar.on .pb-tip { display: none; }
+#propBar.on .pb-ed { display: flex; }
+.pb-what { flex: none; font-size: 13px; color: #0a58ca; white-space: nowrap; }
+#pbVal { flex: 1; min-width: 80px; }
+#propBar button { flex: none; min-height: 34px; padding: 4px 10px; white-space: nowrap; }
+
 #board {
   position: relative;
   flex: 1;
@@ -598,10 +617,6 @@ textarea.short { min-height: 76px; font-size: 15px; }
 input[type="checkbox"] { width: 20px; height: 20px; }
 
 .check { display: flex; align-items: center; gap: 6px; font-size: 14px; }
-/* 對話框裡二選一的範圍按鈕 */
-.choice { display: flex; gap: 8px; }
-.choice button { flex: 1; min-height: 40px; padding: 6px 8px; font-size: 14px; }
-.choice button.on { color: #0a58ca; font-weight: 600; background: #eaf2ff; border-color: #1f6feb; }
 .btn-row { display: flex; flex-wrap: wrap; gap: 6px; }
 .menu-list { display: grid; gap: 8px; }
 .menu-list button { justify-content: flex-start; min-height: 44px; text-align: left; }

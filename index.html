@@ -188,10 +188,10 @@
       <button type="button" data-tool="x" title="畫 X 未知（X）">X</button>
     </div>
     <div class="tb-group seg" id="subSeg" role="group" aria-label="SIG 與 BUS 最小可以畫多寬">
-      <span class="tb-cap">最小</span>
-      <button type="button" data-sub="1" title="SIG、BUS 最小畫一整格">1 格</button>
-      <button type="button" data-sub="2" title="最小畫半格">½ 格</button>
-      <button type="button" data-sub="4" title="最小畫 1/4 格">¼ 格</button>
+      <span class="tb-cap">對齊</span>
+      <button type="button" data-sub="1" title="轉態對齊整格線">1 格</button>
+      <button type="button" data-sub="2" title="轉態可以落在半格">½ 格</button>
+      <button type="button" data-sub="4" title="轉態可以落在 1/4 格">¼ 格</button>
     </div>
     <div class="tb-group">
       <button type="button" id="undoBtn" title="復原（Ctrl+Z）">↶ 復原</button>
@@ -209,6 +209,20 @@
       <button type="button" id="deleteBtn" class="danger">刪除</button>
     </div>
   </header>
+
+  <div id="propBar">
+    <span class="pb-tip">BUS：點兩下加一個轉態，點一段就能在這裡輸入值　·　SIG、BUS 的邊緣都可以拖</span>
+    <div class="pb-ed">
+      <span id="pbWhat" class="pb-what mono"></span>
+      <input id="pbVal" class="mono" type="text" placeholder="輸入值，例如 0xA5；多個值用空白隔開，按 Enter 每個值佔一個時脈週期"
+        autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="next" aria-label="這一段的值">
+      <button type="button" data-pb="z" title="高阻抗">Z</button>
+      <button type="button" data-pb="x" title="未知">X</button>
+      <button type="button" data-pb="mergeL" title="移除左邊的轉態，併入前一段">併入前段</button>
+      <button type="button" data-pb="mergeR" title="移除右邊的轉態，併入後一段">併入後段</button>
+      <button type="button" data-pb="close" title="取消選取" aria-label="取消選取">✕</button>
+    </div>
+  </div>
 
   <main id="board">
     <div id="grid">
