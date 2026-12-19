@@ -43,7 +43,7 @@
       <button type="button" id="addText" class="ic" title="文字框" aria-label="文字框">
         <svg viewBox="0 0 24 24"><path d="M3 9.6V7.2A2.7 2.7 0 0 1 5.7 4.5h12.6A2.7 2.7 0 0 1 21 7.2v2.4M3 14.4v2.4a2.7 2.7 0 0 0 2.7 2.7h12.6a2.7 2.7 0 0 0 2.7-2.7v-2.4"/><text x="12" y="15.9" class="glyph">字</text></svg>
       </button>
-      <button type="button" id="addImage" class="ic" title="匯入圖片（也可以直接拖進來或貼上）" aria-label="匯入圖片">
+      <button type="button" id="addImage" class="ic" title="匯入圖片或筆記檔（圖片也可以直接拖進來或貼上）" aria-label="匯入圖片或筆記檔">
         <svg viewBox="0 0 24 24"><path d="M6.5 6.5V5.4A1.9 1.9 0 0 1 8.4 3.5h11.2a1.9 1.9 0 0 1 1.9 1.9v8.7a1.9 1.9 0 0 1-1.9 1.9h-1.1"/><rect x="2.5" y="7.5" width="16" height="13" rx="2"/><circle cx="7.3" cy="11.5" r="1.4"/><path d="m3 18.6 4.4-3.8 3.1 2.6 3.2-3.2 4.3 4.2"/></svg>
       </button>
       <button type="button" id="addTiming" class="ic" title="插入時序圖" aria-label="插入時序圖">
@@ -278,6 +278,7 @@
 
 <input type="file" id="imageInput" accept="image/*" hidden>
 <input type="file" id="fileInput" accept="application/json,.json" hidden>
+<input type="file" id="mergeInput" accept="application/json,.json" multiple hidden>
 <script src="app.js"></script>
 </body>
 </html>

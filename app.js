@@ -22,7 +22,7 @@
 'use strict';
 (() => {
   // ---------- 常數 ----------
-  const APP_VERSION = '0.18.1';
+  const APP_VERSION = '0.19.0';
   const NB_KEY = 'timingpad.notebook.v2';
   const UI_KEY = 'timingpad.ui.v2';
   const OLD_DOC_KEY = 'timingpad.doc.v1';
@@ -78,6 +78,7 @@
   const edHintEl = $('#edHint');
   // 共用
   const fileInput = $('#fileInput');
+  const mergeInput = $('#mergeInput');
   const dlg = $('#dlg');
   const dlgTitle = $('#dlgTitle');
   const dlgBody = $('#dlgBody');
@@ -5561,6 +5562,7 @@
   function openImageMenu(anchor) {
     const items = [{ label: '從照片或檔案選擇', run: () => imageInput.click() }];
     if (navigator.clipboard && navigator.clipboard.read) items.push({ label: '貼上剪貼簿裡的圖片', run: pasteImageFromClipboard });
+    items.push({ label: '加入筆記檔（.timingpad.json）', run: () => mergeInput.click() });
     openPop(anchor, items, '也可以直接把圖片拖進筆記（iPad 分割畫面時，可以從 Claude App 拖過來），或按 ⌘V／Ctrl＋V 貼上。');
   }
 
@@ -7642,7 +7644,8 @@
       { label: '複製方塊與連線的文字（貼給 Claude）', run: copyDiagramText },
       { label: '整頁匯出 PNG', run: guarded(exportPagePNG) },
       { label: '儲存筆記檔', run: guarded(saveNotebookFile) },
-      { label: '開啟筆記檔', run: () => fileInput.click() },
+      { label: '加入筆記檔到這本白板', run: () => mergeInput.click() },
+      { label: '開啟筆記檔（開成新的白板）', run: () => fileInput.click() },
     ], '方塊與連線的文字讓 Claude 不用辨識圖片；時序圖在編輯器裡按「複製文字」。');
   }
 
@@ -7838,6 +7841,7 @@
           <input id="nbTitleInput" type="text" value="${esc(nb.title)}" placeholder="未命名筆記" autocomplete="off"></div>
         <div class="menu-list">
           <button type="button" data-m="save">儲存筆記檔（.timingpad.json）</button>
+          <button type="button" data-m="merge">加入筆記檔到這本白板</button>
           <button type="button" data-m="open">開啟筆記檔（開成新的白板）</button>
         </div>
         <div class="muted small">筆記會自動存在這台裝置的瀏覽器裡；要備份或換裝置請用「儲存筆記檔」。<br>TimingPad v${APP_VERSION}</div>`,
@@ -7847,6 +7851,7 @@
           closeDialog();
           const m = b.dataset.m;
           if (m === 'save') guarded(saveNotebookFile)();
+          else if (m === 'merge') mergeInput.click();
           else if (m === 'open') fileInput.click();
         }));
       },
@@ -7876,6 +7881,90 @@
     } catch (err) {
       alert(`無法開啟這個檔案：${err.message}`);
     }
+  });
+
+  // 把存在「檔案」裡的筆記檔加進目前這本白板（不開新白板）：
+  // 內容放在畫面中間，多個檔案由左到右排開；加進來的東西用套索選好，可以直接拖到想要的位置；
+  // 全部算一步，復原一次就拿掉
+  async function mergeNotebookFiles(files) {
+    if (!nbReady || galleryOpen) return;
+    const parts = [];
+    for (const f of files) {
+      try {
+        let raw;
+        try {
+          raw = JSON.parse(await f.text());
+        } catch {
+          throw new Error('不是 TimingPad 的筆記檔');
+        }
+        const loaded = normalizeNotebook(raw);
+        // 重新編號，避免跟這本白板原有的項目撞號（例如同一個檔案加兩次）；箭頭黏著的對象跟著換
+        const idMap = new Map(loaded.items.map((it) => [it.id, uid()]));
+        const items = loaded.items.map((it) => {
+          const n = { ...it, id: idMap.get(it.id) };
+          if (it.type === 'arrow') {
+            if (it.a1) n.a1 = { ...it.a1, id: idMap.get(it.a1.id) };
+            if (it.a2) n.a2 = { ...it.a2, id: idMap.get(it.a2.id) };
+          }
+          return n;
+        });
+        const m = new Map(items.map((it) => [it.id, it]));
+        const get = (id) => m.get(id);
+        let b = null;
+        const add = (r) => {
+          b = b ? { x0: Math.min(b.x0, r.x0), y0: Math.min(b.y0, r.y0), x1: Math.max(b.x1, r.x1), y1: Math.max(b.y1, r.y1) } : { ...r };
+        };
+        for (const s of loaded.strokes) add(strokeBounds(s));
+        for (const it of items) add(itemBox(it, get));
+        if (!b) {
+          alert(`${f.name}：這個筆記檔是空的。`);
+          continue;
+        }
+        parts.push({ strokes: loaded.strokes, items, b });
+      } catch (err) {
+        alert(`${f.name}：無法加入（${err && err.message ? err.message : err}）`);
+      }
+    }
+    if (!parts.length) return;
+    const GAP = 60;
+    const totalW = parts.reduce((w, p) => w + (p.b.x1 - p.b.x0), 0) + GAP * (parts.length - 1);
+    const maxH = Math.max(...parts.map((p) => p.b.y1 - p.b.y0));
+    const v = V();
+    const cx = v.x + cssW / v.k / 2;
+    const cy = v.y + cssH / v.k / 2;
+    let x = cx - totalW / 2;
+    const y = cy - maxH / 2;
+    const strokes = [];
+    const items = [];
+    for (const p of parts) {
+      const dx = Math.round(x - p.b.x0);
+      const dy = Math.round(y - p.b.y0);
+      for (const s of p.strokes) strokes.push(shiftStroke(s, dx, dy));
+      for (const it of p.items) items.push(shiftItem(it, dx, dy));
+      x += p.b.x1 - p.b.x0 + GAP;
+    }
+    if (ui.mode !== 'draw' || ui.skTool !== 'lasso') setSkTool('lasso');
+    nbCommit({ strokes: nb.strokes.concat(strokes), items: nb.items.concat(items) });
+    lasso = { strokes: new Set(strokes), ids: new Set(items.map((it) => it.id)) };
+    // 加進來的東西比畫面大：以畫面中心縮小到看得見全部
+    const pad = 30;
+    const k = clamp(Math.min(cssW / (totalW + pad * 2), cssH / (maxH + pad * 2)), SK_MIN_K, 2);
+    if (k < v.k) {
+      v.k = k;
+      v.x = cx - cssW / k / 2;
+      v.y = cy - cssH / k / 2;
+      viewChanged();
+      saveUI();
+    }
+    renderRail();
+    scheduleDraw();
+    flash(`已加入${files.length > 1 ? ` ${parts.length} 個筆記檔` : '筆記檔'}，用套索選好了，可以直接拖到想要的位置；按「復原」可以拿掉。`, 6000);
+  }
+
+  mergeInput.addEventListener('change', () => {
+    const files = [...mergeInput.files];
+    mergeInput.value = '';
+    if (files.length) mergeNotebookFiles(files);
   });
 
   function buildRail() {
