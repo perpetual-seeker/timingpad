@@ -1,5 +1,5 @@
 /* TimingPad service worker：先用快取開啟（可離線），同時在背景抓新版，下次開啟就是新版 */
-const CACHE = 'timingpad-v12';
+const CACHE = 'timingpad-v13';
 const ASSETS = [
   './',
   './index.html',

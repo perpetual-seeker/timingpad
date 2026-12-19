@@ -17,7 +17,7 @@
 'use strict';
 (() => {
   // ---------- 常數 ----------
-  const APP_VERSION = '0.11.0';
+  const APP_VERSION = '0.12.0';
   const NB_KEY = 'timingpad.notebook.v2';
   const UI_KEY = 'timingpad.ui.v2';
   const OLD_DOC_KEY = 'timingpad.doc.v1';
@@ -136,12 +136,12 @@
 
   function blankDoc() {
     const cycles = 16;
-    const sub = 2;
+    const sub = 1;       // 新的時序圖最小畫一整格；要半格在工具列的「最小」切換
     return {
       title: '',
       cycles,
       sub,
-      slotW: DEFAULT_SW,
+      slotW: DEFAULT_SW * 2,
       signals: [
         { id: uid(), type: 'clock', name: 'CLK', color: '#1f6feb', period: 1, duty: 50, offset: 0, arrow: 'rise' },
         { id: uid(), type: 'bit', name: 'SIG1', color: INK, v: Array(cycles * sub).fill('0') },
@@ -427,6 +427,11 @@
       else if (sig.type === 'bit') s += levelSVG(bitRunsPx(sig.v, sw), top, sig.color);
       else if (sig.type === 'bus') s += busSVG(sig, top, sw, n);
     });
+    if (opt.edge) {
+      const x = opt.edge.x * sw + 0.5;
+      const y = opt.edge.row * ROW_H;
+      s += `<path d="M${x} ${y + 3}V${y + ROW_H - 3}" stroke="#1f6feb" stroke-width="3" stroke-linecap="round"/>`;
+    }
     return s;
   }
 
@@ -474,6 +479,18 @@
         }
         return data.length ? { name: s.name, wave: w, data } : { name: s.name, wave: w };
       }
+      const whole = (x) => Math.abs(x - Math.round(x)) < 1e-9;
+      const exact = whole(s.period * d.sub) && whole(((s.period * s.duty) / 100) * d.sub) && whole(s.offset * d.sub);
+      if (!exact) {
+        // 邊緣沒落在字元邊界（例如最小 1 格、週期 1 格）：逐字元取樣會失真，改用時脈寫法
+        const per = r2(s.period * d.sub);
+        const o = { name: s.name, wave: (s.arrow === 'rise' ? 'P' : 'p') + '.'.repeat(Math.max(0, Math.ceil(d.cycles / s.period) - 1)), period: per };
+        if (s.offset) o.phase = r2(-s.offset * d.sub);
+        o.note = `一個 p = 一個週期（佔 ${per} 個字元），先高後低；週期 ${s.period} 格，duty ${s.duty}%` +
+          (s.offset ? `，往右位移 ${s.offset} 格` : '') +
+          (s.arrow === 'rise' ? '，上升緣有箭頭' : s.arrow === 'fall' ? '，下降緣有箭頭' : '');
+        return o;
+      }
       const lv = [];
       for (let i = 0; i < n; i++) lv.push(clockLevel(s, (i + 0.5) / d.sub));
       for (let i = 0; i < n; i++) {
@@ -486,7 +503,7 @@
     });
     let out = '{ "signal": [\n' + sigs.map((o) => `  ${JSON.stringify(o)}`).join(',\n') + '\n]';
     if (d.title) out += `,\n  "head": ${JSON.stringify({ text: d.title })}`;
-    out += `,\n  "foot": ${JSON.stringify({ text: `每個字元 = 1/${d.sub} 格，共 ${d.cycles} 格` })}\n}`;
+    out += `,\n  "foot": ${JSON.stringify({ text: `每個字元 = ${d.sub === 1 ? '1' : `1/${d.sub}`} 格，共 ${d.cycles} 格` })}\n}`;
     return out;
   }
 
@@ -626,7 +643,7 @@
       ? 'SIG：點一下在 0／1 間切換，拖曳可連續畫'
       : `SIG：點或拖曳，把格子設成 ${ui.tool.toUpperCase()}`;
     const nav = TOUCH ? '兩指拖曳捲動、捏合縮放' : 'Ctrl＋滾輪縮放';
-    return `${sig}　·　BUS：拖曳選範圍後輸入值，點一段可修改　·　CLK：點波形改週期　·　` +
+    return `${sig}　·　BUS：點一下改值或從那一格插入，拖曳選範圍，拖兩段的交界線改長度　·　CLK：點波形改週期　·　` +
       `點左側名稱可改名、排序、刪除　·　${nav}　·　按「完成」回到筆記`;
   }
 
@@ -782,6 +799,7 @@
   let future = [];
   let stroke = null;
   let gesture = null;
+  let hoverEdge = null;   // 滑鼠或 Pencil 懸停在哪一條 BUS 交界線上：{ id, i }
   const pointers = new Map();
 
   const isEditing = () => editItemId !== null;
@@ -807,6 +825,7 @@
   }
 
   function afterRestore() {
+    flashMsg = '';
     if (!doc.signals.some((s) => s.id === ui.sel)) ui.sel = null;
     syncEditor();
     render();
@@ -815,14 +834,18 @@
   function undo() {
     if (!history.length) return;
     future.push(snapshot());
+    const sub0 = doc.sub;
     doc = JSON.parse(history.pop());
+    if (doc.sub !== sub0) ui.slotW = clamp((ui.slotW * sub0) / doc.sub, MIN_SW, MAX_SW);
     afterRestore();
   }
 
   function redo() {
     if (!future.length) return;
     history.push(snapshot());
+    const sub0 = doc.sub;
     doc = JSON.parse(future.pop());
+    if (doc.sub !== sub0) ui.slotW = clamp((ui.slotW * sub0) / doc.sub, MIN_SW, MAX_SW);
     afterRestore();
   }
 
@@ -894,6 +917,46 @@
     nbChanged();
   }
 
+  // 正在拖曳、或滑鼠／Pencil 停在上面的 BUS 交界線（segs[i] 的起點）
+  function currentEdge() {
+    const g = stroke && stroke.kind === 'busEdge' ? stroke : (stroke ? null : hoverEdge);
+    if (!g) return null;
+    const row = doc.signals.findIndex((s) => s.id === g.id);
+    const seg = row >= 0 && doc.signals[row].type === 'bus' ? doc.signals[row].segs[g.i] : null;
+    return seg && g.i > 0 ? { row, x: seg.s } : null;
+  }
+
+  // 指標離哪一條交界線夠近（回傳 segs 的索引 i：segs[i-1] 與 segs[i] 之間）
+  function busEdgeAt(sig, e) {
+    const sw = SW();
+    const x = e.clientX - wave.getBoundingClientRect().left;
+    const tol = Math.min(e.pointerType === 'mouse' ? 6 : 12, sw * 0.3);
+    let best = null;
+    for (let i = 1; i < sig.segs.length; i++) {
+      const dist = Math.abs(x - sig.segs[i].s * sw);
+      if (dist <= tol && (!best || dist < best.dist)) best = { i, dist };
+    }
+    return best;
+  }
+
+  function hoverBus(e) {
+    if (!doc || stroke) return;
+    const sig = doc.signals[hit(e).row];
+    const edge = sig && sig.type === 'bus' ? busEdgeAt(sig, e) : null;
+    const next = edge ? { id: sig.id, i: edge.i } : null;
+    if (next ? (hoverEdge && next.id === hoverEdge.id && next.i === hoverEdge.i) : !hoverEdge) return;
+    hoverEdge = next;
+    wave.style.cursor = next ? 'col-resize' : '';
+    render();
+  }
+
+  function clearHover() {
+    if (!hoverEdge) return;
+    hoverEdge = null;
+    wave.style.cursor = '';
+    render();
+  }
+
   function currentPreview() {
     let p = null;
     if (ui.preview) p = ui.preview;
@@ -912,13 +975,15 @@
     const rows = doc.signals.length;
     const H = Math.max(rows, 1) * ROW_H;
 
+    // 刻度不設 viewBox：#ruler 有 1px 下邊框，內容區比 viewBox 矮 1px，
+    // 設了 viewBox 整條刻度會等比縮成 27/28 並置中，和下面的格線對不齊
     ruler.setAttribute('width', W);
     ruler.setAttribute('height', RULER_H);
-    ruler.setAttribute('viewBox', `0 0 ${W} ${RULER_H}`);
+    ruler.removeAttribute('viewBox');
     ruler.innerHTML = rulerSVG(sw * doc.sub, doc.cycles);
 
     let inner = `<defs>${defsSVG()}</defs>` +
-      waveSVG(doc, sw, W, H, { sel: ui.sel, showSub: ui.showSub, preview: currentPreview() });
+      waveSVG(doc, sw, W, H, { sel: ui.sel, showSub: ui.showSub, preview: currentPreview(), edge: currentEdge() });
     if (!rows) {
       inner += `<text x="12" y="${ROW_H / 2}" dy="0.35em" font-size="13" fill="#6b7785">` +
         '點上方「＋CLK／＋SIG／＋BUS」新增訊號</text>';
@@ -941,7 +1006,22 @@
     document.querySelectorAll('#tools [data-tool]').forEach((b) => {
       b.classList.toggle('active', b.dataset.tool === ui.tool);
     });
+    document.querySelectorAll('#subSeg [data-sub]').forEach((b) => {
+      b.classList.toggle('active', Number(b.dataset.sub) === doc.sub);
+    });
     updateHint();
+  }
+
+  // 最小格：SIG、BUS 最小可以畫多寬（一格切成 1、2、4 份）。既有內容換算到新的格子
+  function setSub(sub) {
+    if (!doc || sub === doc.sub) return;
+    const coarser = sub < doc.sub;
+    // 每一格（上方刻度的一格）在畫面上的寬度不變
+    ui.slotW = clamp((ui.slotW * doc.sub) / sub, MIN_SW, MAX_SW);
+    saveUI();
+    commit(() => resampleDoc(doc, doc.cycles, sub));
+    if (coarser) flash('最小格變大了，比它窄的變化會併掉；按「復原」可以還原。', 6000);
+    else if (flashMsg) { flashMsg = ''; updateHint(); }
   }
 
   // ---------- 編輯動作 ----------
@@ -1007,33 +1087,95 @@
 
   // ---------- 編輯器對話框 ----------
   const fmtT = (slot) => String(r2(slot / doc.sub));
+  // 範圍的說法跟上方刻度的數字一致：第 3～5 格。不在整格線上的才用時間表示
+  const fmtRange = (s, e) => (s % doc.sub === 0 && e % doc.sub === 0
+    ? (e - s === doc.sub ? `第 ${s / doc.sub + 1} 格` : `第 ${s / doc.sub + 1}～${e / doc.sub} 格`)
+    : `時間 ${fmtT(s)}–${fmtT(e)}`);
 
-  function openBusDialog(sig, s, e, seg) {
+  // 「0xA5 0x3C Z」→ 一串值；只寫 Z 或 X 是高阻抗或未知
+  function parseBusValues(raw) {
+    return raw.split(/[\s,，、]+/).filter(Boolean).map((t) => {
+      const up = t.toUpperCase();
+      return up === 'Z' ? { k: 'z', v: '' } : up === 'X' ? { k: 'x', v: '' } : { k: 'v', v: t };
+    });
+  }
+
+  // 把一串值從 start 開始填進 BUS，每個值佔一格時間（到下一條整格線）。
+  // fillTo：最後一個值至少填到這裡（拖曳選了範圍或選整段時）；0 表示後面不動
+  function setBusValues(id, start, vals, fillTo) {
+    const n = slots();
+    const unit = doc.sub;
+    let pos = start;
+    vals.forEach((val, i) => {
+      if (pos >= n) return;
+      let end = Math.min(n, (Math.floor(pos / unit) + 1) * unit);
+      if (i === vals.length - 1 && fillTo > end) end = Math.min(n, fillTo);
+      setBusRange(id, pos, end, val.k, val.v);
+      pos = end;
+    });
+  }
+
+  // s、e：這一段（或拖曳選的範圍）。seg：點到的那一段。tap：點一下的位置（細分格），拖曳選範圍時是 null
+  function openBusDialog(sig, s, e, seg, tap) {
     const id = sig.id;
-    ui.preview = { id, a: s, b: e };
-    render();
+    const unit = doc.sub;
+    const n = slots();
+    const u0 = tap === null ? s : Math.floor(tap / unit) * unit;
+    const u1 = Math.min(n, u0 + unit);
+    // 點一下而且這一段比一格長：可以選整段，或只從點到的那一格開始填
+    const canPick = tap !== null && e - s > unit;
+    let scope = 'range';
     const cur = seg ? (seg.k === 'v' ? seg.v : seg.k.toUpperCase()) : '';
     const segIndex = seg ? sig.segs.indexOf(seg) : -1;
     const mergeBtn = seg && sig.segs.length > 1
       ? `<button type="button" data-act="merge">${segIndex > 0 ? '併入前一段' : '併入後一段'}</button>`
       : '';
+    const NOTE = {
+      range: '多個值用空白隔開，就一格一個，最後一個填到結尾。只寫 Z 或 X 是高阻抗或未知。',
+      here: '只改點到的這一格，這一段其他地方不動。多個值用空白隔開，就從這一格往後一格一個。',
+    };
+    const showPreview = () => {
+      ui.preview = scope === 'here' ? { id, a: u0, b: u1 } : { id, a: s, b: e };
+      render();
+    };
+    showPreview();
     openDialog({
-      title: `${sig.name || 'BUS'}：${seg ? '修改這一段' : '設定範圍'}`,
-      html: `<div class="muted">時間 ${fmtT(s)} – ${fmtT(e)}（長度 ${fmtT(e - s)} 格）</div>
+      title: `${sig.name || 'BUS'}：${tap !== null ? '修改' : '設定範圍'}`,
+      html: `${canPick
+        ? `<div class="choice" role="group" aria-label="要改的範圍">
+            <button type="button" data-scope="range" class="on">整段（${fmtRange(s, e)}）</button>
+            <button type="button" data-scope="here">從第 ${u0 / unit + 1} 格開始</button>
+          </div>`
+        : `<div class="muted">${fmtRange(s, e)}（長度 ${fmtT(e - s)} 格）</div>`}
         <div class="field"><label for="busVal">值</label>
-          <input id="busVal" class="mono" type="text" value="${esc(cur)}" placeholder="例如 0xA5、ADDR、D0"
+          <input id="busVal" class="mono" type="text" value="${esc(cur)}" placeholder="例如 0xA5，或 D0 D1 D2"
             autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></div>
         <div class="btn-row">
           <button type="button" data-k="z">Z 高阻抗</button>
           <button type="button" data-k="x">X 未知</button>${mergeBtn}
         </div>
-        <div class="muted small">只輸入一個 Z 或 X，也會當成高阻抗或未知。</div>`,
+        <div id="busNote" class="muted small">${NOTE.range}</div>`,
       init: (root) => {
+        const input = root.querySelector('#busVal');
+        const merge = root.querySelector('[data-act="merge"]');
+        root.querySelectorAll('[data-scope]').forEach((b) => b.addEventListener('click', () => {
+          scope = b.dataset.scope;
+          root.querySelectorAll('[data-scope]').forEach((x) => x.classList.toggle('on', x === b));
+          root.querySelector('#busNote').textContent = NOTE[scope];
+          if (merge) merge.style.display = scope === 'here' ? 'none' : '';
+          // 換成「從這一格開始」是要填新的值：原本那一段的值先清掉；換回來再放回去
+          if (scope === 'here' && input.value === cur) input.value = '';
+          else if (scope === 'range' && !input.value) input.value = cur;
+          showPreview();
+          input.focus();
+        }));
         root.querySelectorAll('[data-k]').forEach((b) => b.addEventListener('click', () => {
-          commit(() => setBusRange(id, s, e, b.dataset.k, ''));
+          commit(() => (scope === 'here'
+            ? setBusRange(id, u0, u1, b.dataset.k, '')
+            : setBusRange(id, s, e, b.dataset.k, '')));
           closeDialog();
         }));
-        root.querySelector('[data-act="merge"]')?.addEventListener('click', () => {
+        merge?.addEventListener('click', () => {
           commit(() => mergeSeg(id, s));
           closeDialog();
         });
@@ -1047,9 +1189,16 @@
           cls: 'primary',
           run: (root) => {
             const raw = root.querySelector('#busVal').value.trim();
-            const up = raw.toUpperCase();
-            const k = up === 'Z' ? 'z' : up === 'X' ? 'x' : 'v';
-            commit(() => setBusRange(id, s, e, k, k === 'v' ? raw : ''));
+            // 沒改過的值照原樣（值裡面本來就有空白的不拆開）
+            const vals = seg && raw === cur
+              ? [seg.k === 'v' ? { k: 'v', v: seg.v } : { k: seg.k, v: '' }]
+              : parseBusValues(raw);
+            if (!vals.length) vals.push({ k: 'v', v: '' });
+            commit(() => {
+              if (scope === 'here') setBusValues(id, u0, vals, 0);
+              else if (vals.length === 1) setBusRange(id, s, e, vals[0].k, vals[0].v);
+              else setBusValues(id, s, vals, e);
+            });
           },
         },
       ],
@@ -1169,11 +1318,11 @@
           <input id="stTitle" type="text" value="${esc(doc.title)}" autocomplete="off"></div>
         <div class="field"><label for="stCycles">時間格數</label>
           <input id="stCycles" type="number" inputmode="numeric" min="1" max="512" step="1" value="${doc.cycles}"></div>
-        <div class="field"><label for="stSub">每格細分</label>
-          <select id="stSub"><option value="1">1（整格）</option><option value="2">2（半格）</option><option value="4">4（1/4 格）</option></select></div>
-        <div class="field"><label for="stShowSub">細分格線</label>
+        <div class="field"><label for="stSub">最小格</label>
+          <select id="stSub"><option value="1">1 格</option><option value="2">½ 格（半格）</option><option value="4">¼ 格</option></select></div>
+        <div class="field"><label for="stShowSub">半格的格線</label>
           <label class="check"><input id="stShowSub" type="checkbox"${ui.showSub ? ' checked' : ''}> 顯示</label></div>
-        <div class="muted small">SIG 與 BUS 的轉態對齊細分格；CLK 的週期以「格」為單位，不受細分影響。<br>
+        <div class="muted small">「最小格」是 SIG 與 BUS 最小可以畫多寬，工具列上也能切換。CLK 的週期以「格」為單位，不受影響。<br>
           編輯器的縮放也決定這張時序圖放在筆記上的大小。</div>`,
       init: (root) => { root.querySelector('#stSub').value = String(doc.sub); },
       actions: [
@@ -1234,12 +1383,16 @@
       return;
     }
     ui.sel = sig.id;
+    hoverEdge = null;
     if (sig.type === 'bit') {
       const val = ui.tool === 'toggle' ? (sig.v[h.slot] === '1' ? '0' : '1') : ui.tool;
       stroke = { kind: 'bit', id: sig.id, last: h.slot, val, snap: snapshot(), changed: false };
       paint(sig, h.slot, h.slot);
     } else if (sig.type === 'bus') {
-      stroke = { kind: 'bus', id: sig.id, a: h.slot, b: h.slot, moved: false };
+      const edge = busEdgeAt(sig, e);
+      stroke = edge
+        ? { kind: 'busEdge', id: sig.id, i: edge.i, a: h.slot, x0: e.clientX, moved: false, snap: snapshot(), changed: false }
+        : { kind: 'bus', id: sig.id, a: h.slot, b: h.slot, moved: false };
     } else {
       stroke = { kind: 'clock', id: sig.id };
     }
@@ -1258,6 +1411,20 @@
       stroke.b = h.slot;
       stroke.moved = true;
       render();
+    } else if (stroke.kind === 'busEdge') {
+      // 動超過 4 px 才算拖曳，沒動就當成點一下
+      if (!stroke.moved && Math.abs(e.clientX - stroke.x0) < 4) return;
+      stroke.moved = true;
+      const segs = sig.segs;
+      const i = stroke.i;
+      const x = e.clientX - wave.getBoundingClientRect().left;
+      const pos = clamp(Math.round(x / SW()), segs[i - 1].s + 1, segs[i].e - 1);
+      if (pos !== segs[i].s) {
+        segs[i - 1].e = pos;
+        segs[i].s = pos;
+        stroke.changed = true;
+        render();
+      }
     }
   }
 
@@ -1272,15 +1439,24 @@
       render();
       return;
     }
+    if (s.kind === 'busEdge' && s.changed) {
+      pushHistory(s.snap);
+      syncEditor();
+    }
     render();
     const sig = findSig(s.id);
     if (cancelled || !sig) return;
-    if (s.kind === 'bus') {
+    if (s.kind === 'busEdge') {
+      // 沒拖動：跟點一下一樣
+      if (s.moved) return;
+      const g = sig.segs.find((x) => s.a >= x.s && s.a < x.e);
+      if (g) openBusDialog(sig, g.s, g.e, g, s.a);
+    } else if (s.kind === 'bus') {
       if (s.moved) {
-        openBusDialog(sig, Math.min(s.a, s.b), Math.max(s.a, s.b) + 1, null);
+        openBusDialog(sig, Math.min(s.a, s.b), Math.max(s.a, s.b) + 1, null, null);
       } else {
         const g = sig.segs.find((x) => s.a >= x.s && s.a < x.e);
-        if (g) openBusDialog(sig, g.s, g.e, g);
+        if (g) openBusDialog(sig, g.s, g.e, g, s.a);
       }
     } else if (s.kind === 'clock') {
       openSignalDialog(sig);
@@ -1290,7 +1466,7 @@
   // 第二根手指放下時，取消第一指剛開始的筆畫
   function cancelStroke() {
     if (!stroke) return;
-    if (stroke.kind === 'bit' && stroke.changed) doc = JSON.parse(stroke.snap);
+    if ((stroke.kind === 'bit' || stroke.kind === 'busEdge') && stroke.changed) doc = JSON.parse(stroke.snap);
     stroke = null;
     render();
   }
@@ -1359,7 +1535,10 @@
   });
 
   wave.addEventListener('pointermove', (e) => {
-    if (!pointers.has(e.pointerId)) return;
+    if (!pointers.has(e.pointerId)) {
+      if (e.pointerType !== 'touch' && !pointers.size) hoverBus(e);
+      return;
+    }
     // 滑鼠按鍵已經放開卻沒收到 pointerup
     if (e.pointerType === 'mouse' && e.buttons === 0) {
       wavePointerEnd(e);
@@ -1383,6 +1562,7 @@
     if (stroke) endStroke(e.type === 'pointercancel' || e.type === 'lostpointercapture');
   }
   wave.addEventListener('pointerup', wavePointerEnd);
+  wave.addEventListener('pointerleave', clearHover);
   wave.addEventListener('pointercancel', wavePointerEnd);
   wave.addEventListener('lostpointercapture', wavePointerEnd);
 
@@ -1444,6 +1624,7 @@
   // ---------- 編輯器工具列 ----------
   document.querySelectorAll('[data-add]').forEach((b) => b.addEventListener('click', () => addSignal(b.dataset.add)));
   document.querySelectorAll('#tools [data-tool]').forEach((b) => b.addEventListener('click', () => setTool(b.dataset.tool)));
+  document.querySelectorAll('#subSeg [data-sub]').forEach((b) => b.addEventListener('click', () => setSub(Number(b.dataset.sub))));
   $('#undoBtn').addEventListener('click', undo);
   $('#redoBtn').addEventListener('click', redo);
   $('#zoomIn').addEventListener('click', () => zoomCenter(1.25));

@@ -477,6 +477,8 @@ body.editing #editor { display: flex; }
 #toolbar .seg button { border-color: var(--chrome-3); }
 .seg button:first-child { border-radius: 8px 0 0 8px; margin-left: 0; }
 .seg button:last-child { border-radius: 0 8px 8px 0; }
+.tb-cap { align-self: center; margin-right: 6px; font-size: 12px; color: #a1a1a6; white-space: nowrap; }
+.seg .tb-cap + button { border-radius: 8px 0 0 8px; margin-left: 0; }
 #toolbar .seg button.active { position: relative; z-index: 1; background: var(--ios-blue); border-color: var(--ios-blue); color: #fff; }
 
 .doc-title {
@@ -596,6 +598,10 @@ textarea.short { min-height: 76px; font-size: 15px; }
 input[type="checkbox"] { width: 20px; height: 20px; }
 
 .check { display: flex; align-items: center; gap: 6px; font-size: 14px; }
+/* 對話框裡二選一的範圍按鈕 */
+.choice { display: flex; gap: 8px; }
+.choice button { flex: 1; min-height: 40px; padding: 6px 8px; font-size: 14px; }
+.choice button.on { color: #0a58ca; font-weight: 600; background: #eaf2ff; border-color: #1f6feb; }
 .btn-row { display: flex; flex-wrap: wrap; gap: 6px; }
 .menu-list { display: grid; gap: 8px; }
 .menu-list button { justify-content: flex-start; min-height: 44px; text-align: left; }
