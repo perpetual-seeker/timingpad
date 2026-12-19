@@ -15,12 +15,14 @@
  *   signal：
  *     clock { period, duty(%), offset, arrow }   period 與 offset 以「格」為單位
  *     bit   { v: ['0'|'1'|'z'|'x', ...] }        長度 = cycles * sub
+ *     bit、bus 可以有 delay（單位：格，0～0.9）：所有轉態畫在格線右邊這麼多，
+ *           表示時脈邊緣之後過一小段時間訊號才變；資料仍然對齊格線
  *     bus   { segs: [{ s, e, k:'v'|'z'|'x', v }] } 以細分格為單位、首尾相接蓋滿整條
  */
 'use strict';
 (() => {
   // ---------- 常數 ----------
-  const APP_VERSION = '0.13.0';
+  const APP_VERSION = '0.14.0';
   const NB_KEY = 'timingpad.notebook.v2';
   const UI_KEY = 'timingpad.ui.v2';
   const OLD_DOC_KEY = 'timingpad.doc.v1';
@@ -193,6 +195,13 @@
     return out;
   }
 
+  // 轉態延遲（格）。0 就不存這個欄位
+  const MAX_DELAY = 0.9;
+  function delayOf(s) {
+    const v = r2(num(s.delay, 0, MAX_DELAY, 0));
+    return v > 0 ? { delay: v } : {};
+  }
+
   function normalizeDoc(d) {
     if (!d || typeof d !== 'object' || !Array.isArray(d.signals)) throw new Error('不是 TimingPad 的時序圖');
     let cycles = int(d.cycles, 1, MAX_CYCLES, 16);
@@ -234,9 +243,9 @@
         });
       } else if (s.type === 'bit') {
         const v = Array.isArray(s.v) ? s.v.map((x) => (BIT_VALUES.includes(x) ? x : 'x')) : [];
-        out.signals.push({ ...base, type: 'bit', v: fitLen(v, n, '0') });
+        out.signals.push({ ...base, type: 'bit', v: fitLen(v, n, '0'), ...delayOf(s) });
       } else if (s.type === 'bus') {
-        out.signals.push({ ...base, type: 'bus', segs: fixSegs(s.segs, n) });
+        out.signals.push({ ...base, type: 'bus', segs: fixSegs(s.segs, n), ...delayOf(s) });
       }
     }
     return out;
@@ -302,12 +311,15 @@
     return xs + (d ? `<path d="${d}" fill="none" stroke="${color}" stroke-width="1.6" stroke-linecap="square"/>` : '');
   }
 
-  function bitRunsPx(v, sw) {
+  // dx：轉態延遲（px）。中間的轉態往右移 dx，頭尾留在原位
+  function bitRunsPx(v, sw, dx = 0) {
     const runs = [];
+    const W = v.length * sw;
+    const X = (i) => (i === 0 ? 0 : i === v.length ? W : Math.min(W, i * sw + dx));
     let s = 0;
     for (let i = 1; i <= v.length; i++) {
       if (i === v.length || v[i] !== v[s]) {
-        runs.push({ a: s * sw, b: i * sw, v: v[s] });
+        if (X(i) > X(s)) runs.push({ a: X(s), b: X(i), v: v[s] });
         s = i;
       }
     }
@@ -359,14 +371,16 @@
     return out;
   }
 
-  function busSVG(sig, top, sw, n) {
+  function busSVG(sig, top, sw, n, dx = 0) {
     const { yH, yL, yM } = levels(top);
     const c = sig.color;
     let out = '';
+    const X = (i) => (i === 0 ? 0 : i === n ? n * sw : Math.min(n * sw, i * sw + dx));
     for (const g of sig.segs) {
-      const xa = g.s * sw;
-      const xb = g.e * sw;
+      const xa = X(g.s);
+      const xb = X(g.e);
       const w = xb - xa;
+      if (w <= 0) continue;
       const d = Math.min(6, w / 3);
       const dl = g.s === 0 ? 0 : d;
       const dr = g.e === n ? 0 : d;
@@ -444,19 +458,25 @@
     let rows = '';
     for (let i = 1; i <= d.signals.length; i++) rows += `M0 ${i * ROW_H - 0.5}H${W}`;
     if (rows) s += `<path d="${rows}" stroke="#f0f2f4" stroke-width="1"/>`;
+    // 每條訊號的轉態延遲（px）
+    const dxOf = (sig) => (sig && sig.type !== 'clock' ? (sig.delay || 0) * cw : 0);
+    const XD = (i, dx) => (i <= 0 ? 0 : i >= n ? n * sw : Math.min(n * sw, i * sw + dx));
     if (opt.preview) {
       const p = opt.preview;
-      s += `<rect x="${p.a * sw}" y="${p.row * ROW_H + 2}" width="${(p.b - p.a) * sw}" height="${ROW_H - 4}" rx="4" ` +
+      const dx = dxOf(d.signals[p.row]);
+      const x0 = XD(p.a, dx);
+      const x1 = XD(p.b, dx);
+      s += `<rect x="${r2(x0)}" y="${p.row * ROW_H + 2}" width="${r2(Math.max(0, x1 - x0))}" height="${ROW_H - 4}" rx="4" ` +
         'fill="rgba(31,111,235,0.14)" stroke="#1f6feb" stroke-width="1"/>';
     }
     d.signals.forEach((sig, i) => {
       const top = i * ROW_H;
       if (sig.type === 'clock') s += clockSVG(sig, top, cw, d.cycles);
-      else if (sig.type === 'bit') s += levelSVG(bitRunsPx(sig.v, sw), top, sig.color);
-      else if (sig.type === 'bus') s += busSVG(sig, top, sw, n);
+      else if (sig.type === 'bit') s += levelSVG(bitRunsPx(sig.v, sw, dxOf(sig)), top, sig.color);
+      else if (sig.type === 'bus') s += busSVG(sig, top, sw, n, dxOf(sig));
     });
     if (opt.edge) {
-      const x = opt.edge.x * sw + 0.5;
+      const x = r2(XD(opt.edge.x, dxOf(d.signals[opt.edge.row]))) + 0.5;
       const y = opt.edge.row * ROW_H;
       s += `<path d="M${x} ${y + 3}V${y + ROW_H - 3}" stroke="#1f6feb" stroke-width="3" stroke-linecap="round"/>`;
     }
@@ -493,11 +513,15 @@
   // 轉成 WaveDrom 文字：一個字元 = 一個細分格。貼給 Claude 比截圖精準
   function waveDromText(d) {
     const n = d.cycles * d.sub;
+    // 有轉態延遲的訊號：phase 是往右移幾個字元，note 用文字再講一次
+    const delayNote = (s) => (s.delay > 0
+      ? { phase: r2(-s.delay * d.sub), note: `所有轉態比格線（時脈邊緣）晚 ${s.delay} 格` }
+      : {});
     const sigs = d.signals.map((s) => {
       let w = '';
       if (s.type === 'bit') {
         for (let i = 0; i < n; i++) w += i && s.v[i] === s.v[i - 1] ? '.' : s.v[i];
-        return { name: s.name, wave: w };
+        return { name: s.name, wave: w, ...delayNote(s) };
       }
       if (s.type === 'bus') {
         const data = [];
@@ -505,7 +529,7 @@
           w += (g.k === 'v' ? '=' : g.k) + '.'.repeat(g.e - g.s - 1);
           if (g.k === 'v') data.push(g.v);
         }
-        return data.length ? { name: s.name, wave: w, data } : { name: s.name, wave: w };
+        return data.length ? { name: s.name, wave: w, data, ...delayNote(s) } : { name: s.name, wave: w, ...delayNote(s) };
       }
       const whole = (x) => Math.abs(x - Math.round(x)) < 1e-9;
       const exact = whole(s.period * d.sub) && whole(((s.period * s.duty) / 100) * d.sub) && whole(s.offset * d.sub);
@@ -974,7 +998,7 @@
   function edgeAt(sig, e) {
     if (sig.type !== 'bus' && sig.type !== 'bit') return null;
     const sw = SW();
-    const x = e.clientX - wave.getBoundingClientRect().left;
+    const x = e.clientX - wave.getBoundingClientRect().left - sigDx(sig);
     const tol = Math.min(e.pointerType === 'mouse' ? 6 : 12, sw * 0.3);
     let best = null;
     for (const at of edgesOf(sig)) {
@@ -1331,7 +1355,7 @@
 
   // 點兩下：在最近的格線加一個轉態，右邊那一段清空並選起來，直接輸入新的值
   function busSplit(sig, clientX) {
-    const x = clientX - wave.getBoundingClientRect().left;
+    const x = clientX - wave.getBoundingClientRect().left - sigDx(sig);
     const pos = clamp(Math.round(x / SW()), 1, slots() - 1);
     if (!sig.segs.some((g) => g.s === pos)) {
       commit(() => {
@@ -1352,6 +1376,13 @@
       s.duty = num(root.querySelector('#ckD').value, 1, 99, s.duty);
       s.offset = num(root.querySelector('#ckO').value, -1000, 1000, s.offset);
       s.arrow = root.querySelector('#ckA').value;
+    } else {
+      const set = (x, v) => { if (v > 0) x.delay = v; else delete x.delay; };
+      const v = r2(num(root.querySelector('#sgDelay').value, 0, MAX_DELAY, s.delay || 0));
+      set(s, v);
+      if (root.querySelector('#sgDelayAll').checked) {
+        doc.signals.forEach((x) => { if (x.type !== 'clock') set(x, v); });
+      }
     }
   }
 
@@ -1380,6 +1411,18 @@
         '<button type="button" data-busfill="v">空白</button><button type="button" data-busfill="z">Z</button>' +
         '<button type="button" data-busfill="x">X</button></div></div>';
     }
+    if (sig.type !== 'clock') {
+      typeHtml += `
+        <div class="field"><label for="sgDelay">轉態延遲</label><div class="unit">
+          <input id="sgDelay" type="number" inputmode="decimal" min="0" max="${MAX_DELAY}" step="0.05" value="${sig.delay || 0}"><span>格</span></div></div>
+        <div class="field"><label></label><div class="btn-row">
+          <button type="button" data-delay="0">無</button>
+          <button type="button" data-delay="0.1">0.1</button>
+          <button type="button" data-delay="0.2">0.2</button>
+          <button type="button" data-delay="0.3">0.3</button>
+          <label class="check"><input id="sgDelayAll" type="checkbox"> 套用到全部 SIG、BUS</label></div></div>
+        <div class="muted small">轉態畫在格線右邊這麼多格，表示時脈邊緣之後過一小段時間訊號才變。資料仍然對齊格線，「複製文字」會註明延遲。</div>`;
+    }
     openDialog({
       title: `${TYPE_LABEL[sig.type]} 訊號`,
       html: `<div class="field"><label for="sgName">名稱</label>
@@ -1393,6 +1436,10 @@
           <button type="button" data-act="del" class="danger">刪除</button></div></div>`,
       init: (root) => {
         if (sig.type === 'clock') root.querySelector('#ckA').value = sig.arrow;
+        // 延遲的快速選項：只填數字，按「套用」才生效
+        root.querySelectorAll('[data-delay]').forEach((b) => b.addEventListener('click', () => {
+          root.querySelector('#sgDelay').value = b.dataset.delay;
+        }));
         root.querySelectorAll('[data-color]').forEach((b) => b.addEventListener('click', () => {
           color = b.dataset.color;
           root.querySelectorAll('[data-color]').forEach((x) => x.classList.toggle('on', x === b));
@@ -1492,11 +1539,17 @@
   }
 
   // ---------- 波形區的指標事件 ----------
+  // 這條訊號的轉態往右畫了多少（px）
+  const sigDx = (sig) => (sig && sig.type !== 'clock' ? (sig.delay || 0) * doc.sub * SW() : 0);
+
+  // 點到哪一列、哪一格。有轉態延遲的訊號照畫出來的位置算
   function hit(e) {
     const r = wave.getBoundingClientRect();
+    const row = Math.floor((e.clientY - r.top) / ROW_H);
+    const dx = sigDx(doc.signals[row]);
     return {
-      slot: clamp(Math.floor((e.clientX - r.left) / SW()), 0, slots() - 1),
-      row: Math.floor((e.clientY - r.top) / ROW_H),
+      slot: clamp(Math.floor((e.clientX - r.left - dx) / SW()), 0, slots() - 1),
+      row,
     };
   }
 
@@ -1600,7 +1653,7 @@
       // 動超過 4 px 才算拖曳，沒動就當成點一下
       if (!stroke.moved && Math.abs(e.clientX - stroke.x0) < 4) return;
       stroke.moved = true;
-      const x = e.clientX - wave.getBoundingClientRect().left;
+      const x = e.clientX - wave.getBoundingClientRect().left - sigDx(sig);
       const pos = clamp(Math.round(x / SW()), stroke.lo, stroke.hi);
       if (pos === stroke.at) return;
       if (sig.type === 'bus') {
