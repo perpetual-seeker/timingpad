@@ -4,6 +4,7 @@
  *   { app:'TimingPad', version:2, title, strokes:[...], items:[...] }
  *   stroke：{ t:'pen'|'mono'|'hl', c:顏色, w:粗細, pr:1 表示依 Pencil 壓力變粗細, p:[x, y, 壓力, ...] }（頁面座標）
  *   item  ：{ id, type:'timing', x, y, doc }（時序圖卡片左上角的頁面座標）
+ *           { id, type:'mindmap', x, y, doc }（心智圖卡片；doc 見「心智圖」一節）
  *
  * 時序圖 doc：
  *   { title, cycles, sub, slotW, axis: 2, signals:[...] }
@@ -22,7 +23,7 @@
 'use strict';
 (() => {
   // ---------- 常數 ----------
-  const APP_VERSION = '0.21.0';
+  const APP_VERSION = '0.22.0';
   const NB_KEY = 'timingpad.notebook.v2';
   const UI_KEY = 'timingpad.ui.v2';
   const OLD_DOC_KEY = 'timingpad.doc.v1';
@@ -102,6 +103,8 @@
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => (
     { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const deepCopy = (o) => JSON.parse(JSON.stringify(o));
+  // 用 SVG 畫成卡片、點了開編輯器的項目：時序圖與心智圖
+  const isVis = (it) => it.type === 'timing' || it.type === 'mindmap';
 
   function distToSeg(px, py, ax, ay, bx, by) {
     const dx = bx - ax;
@@ -719,7 +722,7 @@
   function notebookHint() {
     if (tool() === 'select') {
       return '選取：拖曳可以移動，拖四角縮放；點方塊、箭頭或圖片會出現按鈕列，再點一下方塊或箭頭可以改文字。' +
-        '拖箭頭中間的藍點可以拉彎。點時序圖開啟編輯，拖曳空白處捲動；點上方的筆圖示回到畫圖。';
+        '拖箭頭中間的藍點可以拉彎。點時序圖或心智圖開啟編輯，拖曳空白處捲動；點上方的筆圖示回到畫圖。';
     }
     if (tool() === 'lasso') {
       return '套索：圈住手寫就會選起來（方塊、時序圖、圖片要整個圈進去）。拖曳框內移動；上方按鈕可以拷貝成圖片、' +
@@ -759,6 +762,12 @@
     // 編輯器：底部說明列
     edHintEl.classList.toggle('warn', !!msg);
     edHintEl.textContent = msg || editorHint();
+    // 心智圖編輯器的底部說明列
+    const mh = document.getElementById('mmHint');
+    if (mh) {
+      mh.classList.toggle('warn', !!msg);
+      mh.textContent = msg || mindHint();
+    }
   }
 
   // =====================================================================
@@ -2476,6 +2485,922 @@
   $('#svgBtn').addEventListener('click', guarded(exportSVG));
 
   // =====================================================================
+  //  心智圖：中央主題往外放射；第一層主題用圓圈、一個主題一個顏色，再往外是文字
+  //  （畫法參考 Tony Buzan：中央最大、主線最粗、越往外越細，一條線一個關鍵詞）
+  // =====================================================================
+  // 筆記上的項目：{ id, type: 'mindmap', x, y, doc }
+  // doc：{ v: 1, scale: 在筆記上的大小（也是編輯器的縮放）, root: 節點 }
+  // 節點：{ id, t: 文字, ic: 圖示（emoji，可空）, c: 顏色（只看第一層，空的就照順序配色）, k: [子節點] }
+  const MM_COLORS = ['#e09a00', '#3f6fd8', '#e0612a', '#4e9a36', '#8c5fcf', '#0f8f96', '#cf4b85', '#8a6a3c'];
+  const MM_ROOT_FILL = '#0f6674';
+  const MM_MAIN_LINE = '#8db4ba';
+  const MM_ICONS = ['💡', '🎯', '📌', '❓', '✅', '❌', '⚠️', '🔍', '🧩', '⚙️', '🔧', '🐞', '📈', '⏱️', '📚', '📝',
+    '💰', '👥', '🚀', '🔒', '🧪', '🖥️', '🔌', '📦', '⭐', '❤️'];
+  const MM_MAX_NODES = 600;
+  const MM_MAX_DEPTH = 10;
+  const MM_PH = '新主題';
+  const MM_PAD = 28;
+  const MM_F = [
+    { size: 19, weight: 700, lh: 24, max: 132 },   // 中央
+    { size: 15, weight: 600, lh: 20, max: 104 },   // 第一層（圓圈）
+    { size: 14, weight: 600, lh: 19, max: 220 },   // 第二層
+    { size: 13.5, weight: 400, lh: 18, max: 220 },  // 第三層以後
+  ];
+  const mmFontOf = (depth) => MM_F[Math.min(depth, 3)];
+  const mmFont = (f) => `${f.weight} ${f.size}px ${FONT}`;
+
+  const mmNode = (t = '', k = []) => ({ id: uid(), t, ic: '', c: '', k });
+  const mmBlank = () => ({ v: 1, scale: 1, root: mmNode('中心主題', [mmNode('主題 1'), mmNode('主題 2'), mmNode('主題 3')]) });
+
+  function normalizeMind(raw) {
+    let count = 0;
+    const seen = new Set();
+    const node = (n, depth) => {
+      count++;
+      let id = n && typeof n.id === 'string' && n.id ? n.id.slice(0, 24) : uid();
+      while (seen.has(id)) id = uid();
+      seen.add(id);
+      const out = {
+        id,
+        t: n && typeof n.t === 'string' ? n.t.slice(0, 200) : '',
+        ic: n && typeof n.ic === 'string' ? [...n.ic].slice(0, 4).join('') : '',
+        c: n && typeof n.c === 'string' && /^#[0-9a-f]{6}$/i.test(n.c) ? n.c : '',
+        k: [],
+      };
+      if (n && Array.isArray(n.k) && depth < MM_MAX_DEPTH) {
+        for (const ch of n.k) {
+          if (count >= MM_MAX_NODES) break;
+          if (ch && typeof ch === 'object') out.k.push(node(ch, depth + 1));
+        }
+      }
+      return out;
+    };
+    const ok = raw && typeof raw === 'object';
+    const r = ok && raw.root && typeof raw.root === 'object' ? raw.root : { t: '中心主題' };
+    return { v: 1, scale: num(ok ? raw.scale : 1, 0.3, 3, 1), root: node(r, 0) };
+  }
+
+  // 文字換行：英數字、符號串不拆開，中文一個字一個字排；太長的英數字串硬切
+  function mmWrap(text, f) {
+    const font = mmFont(f);
+    const out = [];
+    const fits = (s) => textW(s, font) <= f.max;
+    for (const para of String(text).split('\n')) {
+      const toks = para.match(/[A-Za-z0-9_.\-/#+:]+|\s+|./gu) || [''];
+      let line = '';
+      for (let tk of toks) {
+        if (fits((line + tk).trimEnd())) {
+          line += tk;
+          continue;
+        }
+        if (line.trim()) out.push(line.trimEnd());
+        line = '';
+        tk = tk.trimStart();
+        while (tk && !fits(tk)) {
+          let n = tk.length - 1;
+          while (n > 1 && !fits(tk.slice(0, n))) n--;
+          out.push(tk.slice(0, n));
+          tk = tk.slice(n);
+        }
+        line = tk;
+      }
+      out.push(line.trimEnd());
+    }
+    return out.slice(0, 10);
+  }
+
+  // 版面：中央在 (0, 0)。第一層從右上開始順時針排：前一半放右邊（上到下），後一半放左邊（下到上）。
+  // 第二層以後是文字，往外一欄一欄排，彎線從父節點的外緣散開（像大括號）。
+  function mmLayout(doc) {
+    const meas = new Map();
+    const measure = (n, depth) => {
+      const f = mmFontOf(depth);
+      const label = n.t || MM_PH;
+      if (depth <= 1) {
+        const lines = mmWrap(label, f);
+        const tw = Math.max(1, ...lines.map((l) => textW(l, mmFont(f))));
+        const icH = n.ic ? (depth === 0 ? 32 : 26) : 0;
+        const th = lines.length * f.lh + icH;
+        const r = Math.max(depth === 0 ? 56 : 40, Math.ceil(Math.hypot(tw / 2, th / 2) + (depth === 0 ? 14 : 10)));
+        meas.set(n, { f, lines, icH, r, w: 2 * r, h: 2 * r });
+      } else {
+        const lines = mmWrap((n.ic ? `${n.ic} ` : '') + label, f);
+        const tw = Math.max(1, ...lines.map((l) => textW(l, mmFont(f))));
+        meas.set(n, { f, lines, w: Math.ceil(tw) + 4, h: lines.length * f.lh });
+      }
+      for (const ch of n.k) measure(ch, depth + 1);
+    };
+    measure(doc.root, 0);
+
+    const KGAP = 6;
+    const bhs = new Map();
+    const bh = (n, depth) => {
+      if (bhs.has(n)) return bhs.get(n);
+      const m = meas.get(n);
+      const own = m.h + (depth >= 2 ? 10 : 0);
+      const kids = n.k.length ? n.k.reduce((a, ch) => a + bh(ch, depth + 1), 0) + KGAP * (n.k.length - 1) : 0;
+      const v = Math.max(own, kids);
+      bhs.set(n, v);
+      return v;
+    };
+
+    const nodes = [];
+    const links = [];
+    const root = doc.root;
+    const R0 = meas.get(root).r;
+    nodes.push({ n: root, depth: 0, side: 0, cx: 0, cy: 0, ...meas.get(root) });
+
+    const curve = (sx, sy, ex, ey, side, c) =>
+      `M${r1(sx)} ${r1(sy)}C${r1(sx + side * c)} ${r1(sy)} ${r1(ex - side * c)} ${r1(ey)} ${r1(ex)} ${r1(ey)}`;
+
+    // p 的子節點：彎線從 (sx, sy) 散開，文字靠近 p 的那一邊對齊 xNear
+    const placeKids = (p, depth, side, color, sx, sy, xNear) => {
+      const total = p.k.reduce((a, ch) => a + bh(ch, depth), 0) + KGAP * (p.k.length - 1);
+      let y = sy - total / 2;
+      for (const ch of p.k) {
+        const h = bh(ch, depth);
+        const cy = y + h / 2;
+        const m = meas.get(ch);
+        const x = side > 0 ? xNear : xNear - m.w;
+        nodes.push({ n: ch, depth, side, color, x, y: cy - m.h / 2, cy, ...m });
+        const ex = side > 0 ? x - 3 : x + m.w + 3;
+        links.push({ d: curve(sx, sy, ex, cy, side, Math.abs(ex - sx) * 0.5), color, w: depth === 2 ? 2.6 : 1.8 });
+        if (ch.k.length) {
+          const fx = side > 0 ? x + m.w + 4 : x - 4;
+          placeKids(ch, depth + 1, side, color, fx, cy, fx + side * 30);
+        }
+        y += h + KGAP;
+      }
+    };
+
+    const L1 = root.k;
+    const nR = Math.ceil(L1.length / 2);
+    const sides = [
+      [L1.slice(0, nR).map((n, i) => ({ n, i })), 1],
+      [L1.slice(nR).map((n, i) => ({ n, i: i + nR })).reverse(), -1],
+    ];
+    for (const [list, side] of sides) {
+      if (!list.length) continue;
+      const hs = list.map(({ n }) => bh(n, 1));
+      const sum = hs.reduce((a, b) => a + b, 0) + 28 * (list.length - 1);
+      // 主題少的時候拉開一點，看起來是從中央放射出去
+      const spread = list.length > 1 ? Math.max(0, R0 * 2 + 60 - sum) / (list.length - 1) : 0;
+      let y = -(sum + spread * (list.length - 1)) / 2;
+      list.forEach(({ n, i }, j) => {
+        const m = meas.get(n);
+        const cy = y + hs[j] / 2;
+        const cx = side * (R0 + 64 + m.r);
+        const color = n.c || MM_COLORS[i % MM_COLORS.length];
+        nodes.push({ n, depth: 1, side, color, cx, cy, ...m });
+        // 主線：從中央的圓邊往外，進主題圓圈時轉成水平
+        const a = Math.atan2(cy, cx);
+        const sx = R0 * Math.cos(a);
+        const sy = R0 * Math.sin(a);
+        const ex = cx - side * m.r;
+        const len = Math.hypot(ex - sx, cy - sy);
+        links.push({
+          d: `M${r1(sx)} ${r1(sy)}C${r1(sx + Math.cos(a) * len * 0.35)} ${r1(sy + Math.sin(a) * len * 0.35)} ` +
+            `${r1(ex - side * len * 0.35)} ${r1(cy)} ${r1(ex)} ${r1(cy)}`,
+          color: MM_MAIN_LINE, w: 5,
+        });
+        if (n.k.length) placeKids(n, 2, side, color, cx + side * m.r, cy, cx + side * (m.r + 40));
+        y += hs[j] + 28 + spread;
+      });
+    }
+
+    let x0 = Infinity;
+    let y0 = Infinity;
+    let x1 = -Infinity;
+    let y1 = -Infinity;
+    for (const nd of nodes) {
+      const b = nd.depth <= 1
+        ? [nd.cx - nd.r, nd.cy - nd.r, nd.cx + nd.r, nd.cy + nd.r]
+        : [nd.x, nd.y, nd.x + nd.w, nd.y + nd.h];
+      x0 = Math.min(x0, b[0]);
+      y0 = Math.min(y0, b[1]);
+      x1 = Math.max(x1, b[2]);
+      y1 = Math.max(y1, b[3]);
+    }
+    return { nodes, links, x0, y0, w: x1 - x0, h: y1 - y0 };
+  }
+
+  // 心智圖的 SVG（筆記卡片、編輯器、匯出共用）。sel：編輯器裡選取中的節點
+  function buildMindSVG(doc, opt = {}) {
+    const L = mmLayout(doc);
+    const s = opt.scale ?? doc.scale;
+    const tx = MM_PAD - L.x0;
+    const ty = MM_PAD - L.y0;
+    const W = Math.ceil(L.w + MM_PAD * 2);
+    const H = Math.ceil(L.h + MM_PAD * 2);
+    const textLines = (lines, f, x, cy, anchor, fill, dy0 = 0) => {
+      const top = cy - (lines.length * f.lh) / 2 + dy0;
+      return lines.map((l, i) => `<text x="${r1(x)}" y="${r1(top + (i + 0.5) * f.lh)}" dy="0.35em" text-anchor="${anchor}" ` +
+        `font-size="${f.size}" font-weight="${f.weight}" fill="${fill}">${esc(l)}</text>`).join('');
+    };
+    let out = L.links.map((l) => `<path d="${l.d}" fill="none" stroke="${l.color}" stroke-width="${l.w}" stroke-linecap="round"/>`).join('');
+    for (const nd of L.nodes) {
+      const n = nd.n;
+      const ph = !n.t;
+      const sel = opt.sel === n.id;
+      out += `<g data-id="${esc(n.id)}">`;
+      if (nd.depth <= 1) {
+        const root = nd.depth === 0;
+        out += root
+          ? `<circle cx="${r1(nd.cx)}" cy="${r1(nd.cy)}" r="${nd.r}" fill="${MM_ROOT_FILL}"/>`
+          : `<circle cx="${r1(nd.cx)}" cy="${r1(nd.cy)}" r="${nd.r}" fill="#ffffff" stroke="${nd.color}" stroke-width="3" filter="url(#mmSh)"/>`;
+        const fill = root ? (ph ? '#b8d4d8' : '#ffffff') : ph ? '#9aa3ab' : '#1f2328';
+        if (n.ic) {
+          out += `<text x="${r1(nd.cx)}" y="${r1(nd.cy - (nd.lines.length * nd.f.lh) / 2)}" text-anchor="middle" ` +
+            `font-size="${root ? 26 : 21}">${esc(n.ic)}</text>`;
+        }
+        out += textLines(nd.lines, nd.f, nd.cx, nd.cy, 'middle', fill, nd.icH / 2);
+        if (sel) out += `<circle cx="${r1(nd.cx)}" cy="${r1(nd.cy)}" r="${nd.r + 6}" fill="none" stroke="#0a84ff" stroke-width="3"/>`;
+      } else {
+        const right = nd.side > 0;
+        out += `<rect x="${r1(nd.x - 6)}" y="${r1(nd.y - 4)}" width="${r1(nd.w + 12)}" height="${r1(nd.h + 8)}" rx="6" ` +
+          `fill="${sel ? '#eaf2ff' : '#ffffff'}" fill-opacity="${sel ? 1 : 0}"${sel ? ' stroke="#0a84ff" stroke-width="2"' : ''}/>`;
+        out += textLines(nd.lines, nd.f, right ? nd.x : nd.x + nd.w, nd.cy, right ? 'start' : 'end', ph ? '#9aa3ab' : '#24292f');
+      }
+      out += '</g>';
+    }
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${r2(W * s)}" height="${r2(H * s)}" viewBox="0 0 ${W} ${H}" ` +
+      `font-family="${FONT}"><defs><filter id="mmSh" x="-20%" y="-20%" width="140%" height="140%">` +
+      '<feDropShadow dx="0" dy="1.5" stdDeviation="2.2" flood-color="#0f1720" flood-opacity="0.18"/></filter></defs>' +
+      `<rect width="${W}" height="${H}" fill="#ffffff"/><g transform="translate(${r1(tx)},${r1(ty)})">${out}</g></svg>`;
+    return { svg, w: r2(W * s), h: r2(H * s) };
+  }
+
+  // ---------- 大綱文字：給 Claude 讀，也可以整段貼進來 ----------
+  // 第一行是中央主題，往下每層多縮兩格、前面加「- 」
+  function mmOutline(doc) {
+    const out = [doc.root.t || MM_PH];
+    const walk = (n, depth) => {
+      for (const ch of n.k) {
+        out.push(`${'  '.repeat(depth)}- ${(ch.t || MM_PH).replace(/\n/g, ' ')}`);
+        walk(ch, depth + 1);
+      }
+    };
+    walk(doc.root, 0);
+    return out.join('\n');
+  }
+
+  // 大綱 → 節點。認得縮排（空白或 Tab）、「- * + •」、「1.」、Markdown 標題（# 中央、## 第一層…）。
+  // 第一行不是項目符號也不是標題，就當中央主題。最上層不只一個時，自動加一個「中心主題」。
+  // old：原本的節點；同一條路徑（每層文字都一樣）的節點沿用原本的 id、圖示、顏色。
+  function mmParseOutline(text, old) {
+    const rows = [];
+    for (const raw of String(text).replace(/\t/g, '  ').split(/\r?\n/)) {
+      if (!raw.trim()) continue;
+      const m = raw.match(/^(\s*)(?:(#{1,6})\s+|([-*+•]|\d+[.)])\s+)?(.*)$/);
+      rows.push({ indent: m[1].length, head: m[2] ? m[2].length : 0, bullet: !!m[3], t: m[4].trim().slice(0, 200) });
+    }
+    if (!rows.length) return null;
+    let headDepth = -1;
+    let stack = [];
+    rows.forEach((r, i) => {
+      if (r.head) {
+        r.depth = r.head - 1;
+        headDepth = r.depth;
+        stack = [];
+      } else if (i === 0 && !r.bullet) {
+        r.depth = 0;
+        headDepth = 0;
+        stack = [];
+      } else {
+        while (stack.length && stack[stack.length - 1] >= r.indent) stack.pop();
+        r.depth = headDepth + 1 + stack.length;
+        stack.push(r.indent);
+      }
+    });
+    // 不能一次跳兩層
+    let prev = -1;
+    for (const r of rows) {
+      r.depth = Math.min(r.depth, prev + 1);
+      prev = r.depth;
+    }
+    const tops = rows.filter((r) => r.depth === 0).length;
+    if (tops !== 1 || rows[0].depth !== 0) {
+      for (const r of rows) r.depth++;
+      rows.unshift({ depth: 0, t: '中心主題' });
+    }
+    const keep = new Map();
+    if (old) {
+      const walk = (n, path) => {
+        const p = `${path}\u0001${n.t}`;
+        if (!keep.has(p)) keep.set(p, n);
+        for (const ch of n.k) walk(ch, p);
+      };
+      walk(old, '');
+    }
+    const used = new Set();
+    const make = (t, path) => {
+      const o = keep.get(path);
+      const n = mmNode(t);
+      if (o && !used.has(o.id)) {
+        used.add(o.id);
+        Object.assign(n, { id: o.id, ic: o.ic, c: o.c });
+      }
+      return n;
+    };
+    const root = make(rows[0].t, `\u0001${rows[0].t}`);
+    const chain = [{ n: root, path: `\u0001${rows[0].t}` }];
+    let count = 1;
+    for (const r of rows.slice(1)) {
+      if (count >= MM_MAX_NODES || r.depth > MM_MAX_DEPTH) continue;
+      chain.length = r.depth;
+      const parent = chain[r.depth - 1];
+      const path = `${parent.path}\u0001${r.t}`;
+      const n = make(r.t, path);
+      parent.n.k.push(n);
+      chain.push({ n, path });
+      count++;
+    }
+    return root;
+  }
+
+  // ---------- 心智圖編輯器 ----------
+  let mm = null;   // { id, doc, snap, start, hist, fut, sel, typing }
+  const mmOpen = () => mm !== null;
+  const mmEl = $('#mmEditor');
+  const mmBoard = $('#mmBoard');
+  const mmStage = $('#mmStage');
+  const mmText = $('#mmText');
+  const mmProp = $('#mmProp');
+  const mmHintEl = $('#mmHint');
+  const mmPointers = new Map();
+  let mmGest = null;   // 手指捲動或捏合：{ kind, ... }
+  let mmTapAt = null;  // 上一次點節點：{ id, t }，用來判斷點兩下
+
+  const mmSnap = () => JSON.stringify(mm.doc);
+
+  function mmFind(id, n = mm.doc.root, parent = null, depth = 0) {
+    if (n.id === id) return { n, parent, depth, i: parent ? parent.k.indexOf(n) : -1 };
+    for (const ch of n.k) {
+      const r = mmFind(id, ch, n, depth + 1);
+      if (r) return r;
+    }
+    return null;
+  }
+  const mmCount = (n) => 1 + n.k.reduce((a, ch) => a + mmCount(ch), 0);
+
+  function mindHint() {
+    const nav = TOUCH ? '一指拖曳捲動、兩指捏合縮放' : 'Ctrl＋滾輪縮放';
+    return '點主題選取，在上面的輸入列打字（Apple Pencil 可以直接寫）　·　Enter 加同層、Tab 加子主題，' +
+      `或用「＋子主題」「＋同層」　·　「大綱」可以整段貼上縮排文字　·　${nav}　·　按「完成」回到筆記`;
+  }
+
+  // 寫回筆記（不進筆記的復原紀錄；關閉編輯器時整段算一步）
+  function mmSync() {
+    const i = nb.items.findIndex((x) => x.id === mm.id);
+    if (i < 0) return;
+    const json = JSON.stringify(mm.doc);
+    if (JSON.stringify(nb.items[i].doc) === json) return;
+    const items = nb.items.slice();
+    items[i] = { ...nb.items[i], doc: JSON.parse(json) };
+    nb.items = items;
+    baseDirty = true;
+    nbSaveSoon();
+  }
+
+  function mmPush(snap) {
+    mm.hist.push(snap);
+    if (mm.hist.length > MAX_HISTORY) mm.hist.shift();
+    mm.fut = [];
+  }
+
+  // 打字算一步：從開始打到換節點、按 Enter 或離開輸入列
+  function mmEndTyping() {
+    if (!mm || mm.typing === null) return;
+    if (mmSnap() !== mm.typing) mmPush(mm.typing);
+    mm.typing = null;
+  }
+
+  function mmCommit(fn) {
+    mmEndTyping();
+    const snap = mmSnap();
+    fn();
+    if (mmSnap() !== snap) {
+      mmPush(snap);
+      mmSync();
+    }
+    mmRender();
+    mmSyncInput();
+  }
+
+  function mmRestore(json) {
+    const scale = mm.doc.scale;
+    mm.doc = JSON.parse(json);
+    mm.doc.scale = scale;   // 縮放不算在復原裡
+    if (!mmFind(mm.sel)) mm.sel = mm.doc.root.id;
+    mmSync();
+    mmRender();
+    mmSyncInput();
+  }
+
+  function mmUndo() {
+    mmEndTyping();
+    if (!mm.hist.length) return;
+    mm.fut.push(mmSnap());
+    mmRestore(mm.hist.pop());
+  }
+
+  function mmRedo() {
+    mmEndTyping();
+    if (!mm.fut.length) return;
+    mm.hist.push(mmSnap());
+    mmRestore(mm.fut.pop());
+  }
+
+  // 重畫時中央主題留在畫面上同一個位置：左邊的主題變多、變長時，整張圖才不會往右跳
+  const mmRootPos = () => {
+    const g = mmStage.querySelector('g[data-id]');
+    if (!g) return null;
+    const r = g.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  };
+
+  function mmRender() {
+    if (!mm) return;
+    const before = mmRootPos();
+    mmStage.innerHTML = buildMindSVG(mm.doc, { sel: mm.sel }).svg;
+    const after = before && mmRootPos();
+    if (after) {
+      mmBoard.scrollLeft += after.x - before.x;
+      mmBoard.scrollTop += after.y - before.y;
+    }
+    $('#mmUndo').disabled = !mm.hist.length && !(mm.typing !== null && mmSnap() !== mm.typing);
+    $('#mmRedo').disabled = !mm.fut.length;
+    const f = mm.sel && mmFind(mm.sel);
+    const isRoot = !!f && f.depth === 0;
+    for (const b of mmEl.querySelectorAll('[data-mm-need]')) {
+      const need = b.dataset.mmNeed;
+      b.disabled = !f || (need === 'nonroot' && isRoot) ||
+        (need === 'up' && (isRoot || f.i <= 0)) || (need === 'down' && (isRoot || f.i >= f.parent.k.length - 1)) ||
+        (need === 'out' && f.depth < 2) || (need === 'in' && (isRoot || f.i <= 0));
+    }
+  }
+
+  function mmSyncInput() {
+    const f = mm && mm.sel && mmFind(mm.sel);
+    mmProp.classList.toggle('on', !!f);
+    if (!f) {
+      mmText.value = '';
+      mmText.disabled = true;
+      return;
+    }
+    mmText.disabled = false;
+    if (mmText.value !== f.n.t) mmText.value = f.n.t;
+    $('#mmWhat').textContent = f.depth === 0 ? '中央主題' : `第 ${f.depth} 層`;
+  }
+
+  // 讓選取的節點在畫面裡（新增的節點可能在畫面外）
+  function mmReveal(id, center) {
+    const el = id && mmStage.querySelector(`[data-id="${CSS.escape(id)}"]`);
+    if (!el) return;
+    const br = mmBoard.getBoundingClientRect();
+    const er = el.getBoundingClientRect();
+    if (center) {
+      mmBoard.scrollLeft += er.left + er.width / 2 - (br.left + br.width / 2);
+      mmBoard.scrollTop += er.top + er.height / 2 - (br.top + br.height / 2);
+      return;
+    }
+    const m = 40;
+    if (er.left < br.left + m) mmBoard.scrollLeft -= br.left + m - er.left;
+    else if (er.right > br.right - m) mmBoard.scrollLeft += er.right - (br.right - m);
+    if (er.top < br.top + m) mmBoard.scrollTop -= br.top + m - er.top;
+    else if (er.bottom > br.bottom - m) mmBoard.scrollTop += er.bottom - (br.bottom - m);
+  }
+
+  function mmSelect(id, edit) {
+    if (mm.sel !== id) mmEndTyping();
+    mm.sel = id;
+    mmRender();
+    mmSyncInput();
+    if (id) mmReveal(id);
+    if (edit && id) {
+      mmText.focus();
+      mmText.select();
+    }
+  }
+
+  function openMind(id) {
+    const item = nb.items.find((x) => x.id === id && x.type === 'mindmap');
+    if (!item) return;
+    act = null;
+    pan = null;
+    tapCand = null;
+    badgeDown = null;
+    selId = null;
+    flashMsg = '';
+    clearTimeout(flashTimer);
+    const doc = deepCopy(item.doc);
+    mm = { id, doc, snap: { strokes: nb.strokes, items: nb.items }, start: JSON.stringify(doc), hist: [], fut: [], sel: doc.root.id, typing: null };
+    mmPointers.clear();
+    mmGest = null;
+    mmTapAt = null;
+    document.body.classList.add('mm-editing');
+    mmRender();
+    mmSyncInput();
+    updateHint();
+    requestAnimationFrame(() => mmReveal(mm && mm.doc.root.id, true));
+  }
+
+  function closeMind() {
+    if (!mm) return;
+    mmText.blur();
+    mmEndTyping();
+    mmSync();
+    const item = nb.items.find((x) => x.id === mm.id);
+    if (item && JSON.stringify(item.doc) !== mm.start) pushNbHistory(mm.snap);
+    mm = null;
+    document.body.classList.remove('mm-editing');
+    baseDirty = true;
+    scheduleDraw();
+    renderRail();
+    updateHint();
+  }
+
+  function deleteMindItem() {
+    if (!confirm('刪除這張心智圖？回到筆記後可以按 ↶ 復原。')) return;
+    const id = mm.id;
+    pushNbHistory(mm.snap);
+    mm = null;
+    document.body.classList.remove('mm-editing');
+    nb.items = nb.items.filter((x) => x.id !== id);
+    nbChanged();
+    updateHint();
+  }
+
+  // ---------- 編輯動作 ----------
+  function mmAddChild() {
+    const f = mmFind(mm.sel);
+    if (!f) return;
+    if (mmCount(mm.doc.root) >= MM_MAX_NODES) {
+      flash(`心智圖最多 ${MM_MAX_NODES} 個主題。`);
+      return;
+    }
+    if (f.depth >= MM_MAX_DEPTH) {
+      flash(`最多 ${MM_MAX_DEPTH} 層。`);
+      return;
+    }
+    const n = mmNode('');
+    mmCommit(() => f.n.k.push(n));
+    mmSelect(n.id, true);
+  }
+
+  function mmAddSibling() {
+    const f = mmFind(mm.sel);
+    if (!f) return;
+    if (!f.parent) {
+      mmAddChild();
+      return;
+    }
+    if (mmCount(mm.doc.root) >= MM_MAX_NODES) {
+      flash(`心智圖最多 ${MM_MAX_NODES} 個主題。`);
+      return;
+    }
+    const n = mmNode('');
+    mmCommit(() => f.parent.k.splice(f.i + 1, 0, n));
+    mmSelect(n.id, true);
+  }
+
+  function mmDelete() {
+    const f = mmFind(mm.sel);
+    if (!f || !f.parent) return;
+    const next = f.parent.k[f.i + 1] || f.parent.k[f.i - 1] || f.parent;
+    mmCommit(() => f.parent.k.splice(f.i, 1));
+    mmSelect(next.id);
+    if (f.n.k.length) flash(`已刪除「${f.n.t || MM_PH}」和底下 ${mmCount(f.n) - 1} 個主題，按「↶ 復原」可以救回來。`);
+  }
+
+  function mmMove(dir) {
+    const f = mmFind(mm.sel);
+    if (!f || !f.parent) return;
+    const j = f.i + dir;
+    if (j < 0 || j >= f.parent.k.length) return;
+    mmCommit(() => {
+      const a = f.parent.k;
+      [a[f.i], a[j]] = [a[j], a[f.i]];
+    });
+    mmReveal(mm.sel);
+  }
+
+  // 升一層：變成父節點的下一個兄弟；降一層：變成前一個兄弟的最後一個子節點
+  function mmOutdent() {
+    const f = mmFind(mm.sel);
+    if (!f || f.depth < 2) return;
+    const g = mmFind(f.parent.id);
+    mmCommit(() => {
+      f.parent.k.splice(f.i, 1);
+      g.parent.k.splice(g.i + 1, 0, f.n);
+    });
+    mmReveal(mm.sel);
+  }
+
+  function mmIndent() {
+    const f = mmFind(mm.sel);
+    if (!f || !f.parent || f.i <= 0) return;
+    const prev = f.parent.k[f.i - 1];
+    mmCommit(() => {
+      f.parent.k.splice(f.i, 1);
+      prev.k.push(f.n);
+    });
+    mmReveal(mm.sel);
+  }
+
+  // 顏色跟著第一層的主題（整個分支同一個顏色）
+  function mmBranchOf(id) {
+    const r = mm.doc.root;
+    return r.k.find((b) => b.id === id || !!mmFind(id, b));
+  }
+
+  function mmColorDialog() {
+    const br = mmBranchOf(mm.sel);
+    if (!br) {
+      flash('中央主題的顏色固定；選第一層以下的主題，可以換整個分支的顏色。');
+      return;
+    }
+    const i = mm.doc.root.k.indexOf(br);
+    const auto = MM_COLORS[i % MM_COLORS.length];
+    openDialog({
+      title: `「${br.t || MM_PH}」分支的顏色`,
+      html: '<div class="swatches mm-sw">' +
+        MM_COLORS.map((c) => `<button type="button" class="sw${(br.c || auto) === c ? ' on' : ''}" data-c="${c}" ` +
+          `style="background:${c}" aria-label="${c}"></button>`).join('') +
+        '</div><div class="muted small">整個分支（這個主題和往外的線）都會換成這個顏色。</div>',
+      init: (root) => root.querySelectorAll('[data-c]').forEach((b) => b.addEventListener('click', () => {
+        mmCommit(() => { br.c = b.dataset.c === auto ? '' : b.dataset.c; });
+        closeDialog();
+      })),
+      actions: [{ label: '關閉' }],
+    });
+  }
+
+  function mmIconDialog() {
+    const f = mmFind(mm.sel);
+    if (!f) return;
+    openDialog({
+      title: '圖示',
+      html: '<div class="mm-icons">' +
+        MM_ICONS.map((e) => `<button type="button" data-ic="${e}"${f.n.ic === e ? ' class="on"' : ''}>${e}</button>`).join('') +
+        '</div><div class="muted small">圖示放在主題文字的上面（中央與第一層）或前面（往外的主題）。</div>',
+      init: (root) => root.querySelectorAll('[data-ic]').forEach((b) => b.addEventListener('click', () => {
+        mmCommit(() => { f.n.ic = b.dataset.ic; });
+        closeDialog();
+      })),
+      actions: [
+        { label: '拿掉圖示', run: () => { mmCommit(() => { f.n.ic = ''; }); return true; } },
+        { label: '關閉' },
+      ],
+    });
+  }
+
+  function mmOutlineDialog() {
+    mmEndTyping();
+    openDialog({
+      title: '大綱',
+      html: '<div class="muted small">一行一個主題，往右縮排就是下一層（可以用空白、Tab、「- 」、「1.」，或 Markdown 的 # 標題）。' +
+        '第一行是中央主題。可以把 Claude 給的條列整段貼進來；按「套用」換掉整張心智圖，按「↶ 復原」可以還原。</div>' +
+        `<textarea id="mmOutline" class="mm-outline" spellcheck="false">${esc(mmOutline(mm.doc))}</textarea>`,
+      focus: '#mmOutline',
+      actions: [
+        { label: '取消' },
+        {
+          label: '套用',
+          primary: true,
+          cls: 'primary',
+          run: (root) => {
+            const r = mmParseOutline(root.querySelector('#mmOutline').value, mm.doc.root);
+            if (!r) {
+              alert('大綱是空的。');
+              return false;
+            }
+            mmCommit(() => { mm.doc.root = r; });
+            if (!mmFind(mm.sel)) mmSelect(mm.doc.root.id);
+            requestAnimationFrame(() => mmReveal(mm && mm.doc.root.id, true));
+            return true;
+          },
+        },
+      ],
+    });
+  }
+
+  async function mmCopyText() {
+    mmEndTyping();
+    const text = mmOutline(mm.doc);
+    try {
+      await navigator.clipboard.writeText(text);
+      flash('已複製心智圖的大綱文字，可以直接貼給 Claude。');
+    } catch {
+      openDialog({
+        title: '心智圖的大綱文字',
+        html: '<div class="muted small">自動複製失敗，請全選後手動複製。</div>' +
+          `<textarea class="mono" readonly>${esc(text)}</textarea>`,
+        actions: [{ label: '關閉', primary: true, cls: 'primary' }],
+        focus: 'textarea',
+      });
+    }
+  }
+
+  const mmBase = () => safeName(mm.doc.root.t, 'mindmap');
+
+  async function mmExportPNG() {
+    mmEndTyping();
+    const base = buildMindSVG(mm.doc, { scale: 1 });
+    const scale = Math.min(2, Math.sqrt(16e6 / (base.w * base.h)));
+    const img = await loadImage(svgURL(buildMindSVG(mm.doc, { scale }).svg));
+    const c = document.createElement('canvas');
+    c.width = Math.round(base.w * scale);
+    c.height = Math.round(base.h * scale);
+    const g = c.getContext('2d');
+    g.fillStyle = '#ffffff';
+    g.fillRect(0, 0, c.width, c.height);
+    g.drawImage(img, 0, 0, c.width, c.height);
+    await saveBlob(await canvasToBlob(c), `${mmBase()}.png`);
+  }
+
+  // 縮放：也決定心智圖放在筆記上的大小；以畫面中心為準
+  function mmZoom(factor, clientX, clientY) {
+    const br = mmBoard.getBoundingClientRect();
+    const px = (clientX ?? br.left + br.width / 2) - br.left;
+    const py = (clientY ?? br.top + br.height / 2) - br.top;
+    const svg = mmStage.firstElementChild;
+    const sr = svg.getBoundingClientRect();
+    const ax = (br.left + px - sr.left) / sr.width;
+    const ay = (br.top + py - sr.top) / sr.height;
+    const s = clamp(mm.doc.scale * factor, 0.4, 2.5);
+    if (s === mm.doc.scale) return;
+    mm.doc.scale = r2(s);
+    mmRender();
+    mmSync();
+    const nr = mmStage.firstElementChild.getBoundingClientRect();
+    mmBoard.scrollLeft += nr.left + ax * nr.width - (br.left + px);
+    mmBoard.scrollTop += nr.top + ay * nr.height - (br.top + py);
+  }
+
+  // ---------- 編輯器裡的點選、捲動、捏合 ----------
+  mmStage.addEventListener('touchmove', (e) => { if (e.cancelable) e.preventDefault(); }, { passive: false });
+
+  mmStage.addEventListener('pointerdown', (e) => {
+    if (!mm) return;
+    mmPointers.set(e.pointerId, { x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, type: e.pointerType });
+    try { mmStage.setPointerCapture(e.pointerId); } catch { /* 略過 */ }
+    if (mmPointers.size === 2) {
+      const [p, q] = [...mmPointers.values()];
+      mmGest = { kind: 'pinch', dist: Math.max(1, Math.hypot(p.x - q.x, p.y - q.y)), mx: (p.x + q.x) / 2, my: (p.y + q.y) / 2 };
+    } else if (mmPointers.size === 1) {
+      mmGest = { kind: 'tap', id: e.pointerId };
+    }
+  });
+
+  mmStage.addEventListener('pointermove', (e) => {
+    const p = mmPointers.get(e.pointerId);
+    if (!p || !mm) return;
+    const dx = e.clientX - p.x;
+    const dy = e.clientY - p.y;
+    p.x = e.clientX;
+    p.y = e.clientY;
+    if (mmGest && mmGest.kind === 'pinch' && mmPointers.size >= 2) {
+      const [a, b] = [...mmPointers.values()];
+      const dist = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y));
+      const mx = (a.x + b.x) / 2;
+      const my = (a.y + b.y) / 2;
+      mmBoard.scrollLeft -= mx - mmGest.mx;
+      mmBoard.scrollTop -= my - mmGest.my;
+      if (Math.abs(dist / mmGest.dist - 1) > 0.04) {
+        mmZoom(dist / mmGest.dist, mx, my);
+        mmGest.dist = dist;
+      }
+      mmGest.mx = mx;
+      mmGest.my = my;
+      return;
+    }
+    if (mmGest && mmGest.kind === 'tap' && Math.hypot(e.clientX - p.x0, e.clientY - p.y0) > 8) mmGest = { kind: 'pan' };
+    if (mmGest && mmGest.kind === 'pan') {
+      mmBoard.scrollLeft -= dx;
+      mmBoard.scrollTop -= dy;
+    }
+  });
+
+  function mmPointerEnd(e) {
+    const p = mmPointers.get(e.pointerId);
+    if (!p) return;
+    mmPointers.delete(e.pointerId);
+    const g = mmGest;
+    if (!mmPointers.size) mmGest = null;
+    else if (g && g.kind === 'pinch') mmGest = { kind: 'pan' };
+    if (!mm || e.type !== 'pointerup' || !g || g.kind !== 'tap' || g.id !== e.pointerId) return;
+    // 點一下：選節點；點已選的節點或點兩下：開始打字；點空白：取消選取
+    const hit = document.elementFromPoint(e.clientX, e.clientY);
+    const el = hit && hit.closest && hit.closest('#mmStage [data-id]');
+    const id = el ? el.dataset.id : null;
+    const now = performance.now();
+    const again = id && (mm.sel === id || (mmTapAt && mmTapAt.id === id && now - mmTapAt.t < 400));
+    mmTapAt = id ? { id, t: now } : null;
+    if (!id) {
+      mmText.blur();
+      mmSelect(null);
+      return;
+    }
+    mmSelect(id, again);
+  }
+  mmStage.addEventListener('pointerup', mmPointerEnd);
+  mmStage.addEventListener('pointercancel', mmPointerEnd);
+
+  mmBoard.addEventListener('wheel', (e) => {
+    if (!mm || !(e.ctrlKey || e.metaKey)) return;
+    e.preventDefault();
+    mmZoom(Math.exp(-e.deltaY * 0.0025), e.clientX, e.clientY);
+  }, { passive: false });
+
+  // ---------- 輸入列 ----------
+  mmText.addEventListener('input', () => {
+    const f = mm && mm.sel && mmFind(mm.sel);
+    if (!f) return;
+    if (mm.typing === null) mm.typing = mmSnap();
+    f.n.t = mmText.value.slice(0, 200);
+    mmSync();
+    mmRender();
+  });
+
+  mmText.addEventListener('keydown', (e) => {
+    if (!mm || e.isComposing || e.keyCode === 229) return;   // 注音、拼音選字中
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && e.key.toLowerCase() === 'z') {
+      e.preventDefault();
+      if (e.shiftKey) mmRedo();
+      else mmUndo();
+      return;
+    }
+    if (mod && e.key.toLowerCase() === 'y') {
+      e.preventDefault();
+      mmRedo();
+      return;
+    }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      mmAddSibling();
+    } else if (e.key === 'Tab') {
+      e.preventDefault();
+      if (e.shiftKey) mmOutdent();
+      else mmAddChild();
+    } else if (e.key === 'Escape') {
+      mmText.blur();
+    } else if (e.key === 'Backspace' && !mmText.value) {
+      // 空白的主題按刪除鍵：整個拿掉，回到前一個
+      const f = mmFind(mm.sel);
+      if (f && f.parent && !f.n.k.length) {
+        e.preventDefault();
+        const prev = f.parent.k[f.i - 1] || f.parent;
+        mmCommit(() => f.parent.k.splice(f.i, 1));
+        mmSelect(prev.id, true);
+      }
+    }
+  });
+  mmText.addEventListener('blur', () => {
+    if (!mm) return;
+    mmEndTyping();
+    mmRender();
+  });
+
+  // 編輯器沒有焦點在輸入列時的快捷鍵（全域 keydown 呼叫）
+  function mindKey(e) {
+    const mod = e.ctrlKey || e.metaKey;
+    const k = e.key.toLowerCase();
+    if (mod && k === 'z') { e.preventDefault(); if (e.shiftKey) mmRedo(); else mmUndo(); return; }
+    if (mod && k === 'y') { e.preventDefault(); mmRedo(); return; }
+    if (mod || e.altKey) return;
+    if (k === 'escape') { closeMind(); return; }
+    if (!mm.sel) return;
+    if (k === 'tab') { e.preventDefault(); if (e.shiftKey) mmOutdent(); else mmAddChild(); return; }
+    if (k === 'enter') { e.preventDefault(); mmSelect(mm.sel, true); return; }
+    if (k === 'delete' || k === 'backspace') { e.preventDefault(); mmDelete(); return; }
+    if (k === ' ' || k === 'f2') { e.preventDefault(); mmSelect(mm.sel, true); }
+  }
+
+  // ---------- 工具列 ----------
+  $('#mmDone').addEventListener('click', closeMind);
+  $('#mmAddChild').addEventListener('click', mmAddChild);
+  $('#mmAddSib').addEventListener('click', mmAddSibling);
+  $('#mmDel').addEventListener('click', mmDelete);
+  $('#mmUp').addEventListener('click', () => mmMove(-1));
+  $('#mmDown').addEventListener('click', () => mmMove(1));
+  $('#mmOut').addEventListener('click', mmOutdent);
+  $('#mmIn').addEventListener('click', mmIndent);
+  $('#mmColor').addEventListener('click', mmColorDialog);
+  $('#mmIcon').addEventListener('click', mmIconDialog);
+  $('#mmUndo').addEventListener('click', mmUndo);
+  $('#mmRedo').addEventListener('click', mmRedo);
+  $('#mmZoomOut').addEventListener('click', () => mmZoom(1 / 1.25));
+  $('#mmZoomIn').addEventListener('click', () => mmZoom(1.25));
+  $('#mmOutlineBtn').addEventListener('click', mmOutlineDialog);
+  $('#mmCopy').addEventListener('click', mmCopyText);
+  $('#mmPng').addEventListener('click', guarded(mmExportPNG));
+  $('#mmDeleteMap').addEventListener('click', deleteMindItem);
+  // 按工具列按鈕時，輸入列不要失去焦點（iPad 的鍵盤才不會一直收起來又跳出來）
+  for (const b of mmEl.querySelectorAll('[data-keep-focus]')) b.addEventListener('pointerdown', (e) => e.preventDefault());
+
+  // =====================================================================
   //  筆記：資料、復原、保存
   // =====================================================================
   const nb = { title: '', strokes: [], items: [] };
@@ -2516,13 +3441,15 @@
     const seen = new Set();
     const P = (v) => num(v, -1e6, 1e6, 0);
     for (const it of raw.items || []) {
-      if (!it || !['timing', 'image', 'shape', 'arrow'].includes(it.type)) continue;
+      if (!it || !['timing', 'mindmap', 'image', 'shape', 'arrow'].includes(it.type)) continue;
       try {
         let id = typeof it.id === 'string' && it.id ? it.id : uid();
         while (seen.has(id)) id = uid();
         seen.add(id);
         if (it.type === 'timing') {
           items.push({ id, type: 'timing', x: P(it.x), y: P(it.y), doc: normalizeDoc(it.doc) });
+        } else if (it.type === 'mindmap') {
+          items.push({ id, type: 'mindmap', x: P(it.x), y: P(it.y), doc: normalizeMind(it.doc) });
         } else if (it.type === 'image') {
           // 只收內嵌的圖片（data URL），外部網址會讓匯出整頁圖片失敗
           if (typeof it.src !== 'string' || !IMG_SRC.test(it.src)) continue;
@@ -2922,6 +3849,13 @@
           if (s.segs) for (const g of s.segs) if (g.v) out.push(g.v);
         }
       }
+      if (it.type === 'mindmap') {
+        const walk = (n) => {
+          if (n.t) out.push(n.t);
+          n.k.forEach(walk);
+        };
+        walk(it.doc.root);
+      }
     }
     return out.join(' ').replace(/\s+/g, ' ').slice(0, 4000);
   }
@@ -2949,7 +3883,7 @@
     g.fillRect(0, 0, THUMB_W, THUMB_H);
     const b = contentBounds();
     if (b) {
-      await Promise.all(nb.items.map((it) => (it.type === 'timing' ? itemVisual(it).promise
+      await Promise.all(nb.items.map((it) => (isVis(it) ? itemVisual(it).promise
         : it.type === 'image' ? imageEntry(it.src).promise : null)));
       const pad = 22;
       const bw = Math.max(1, b.x1 - b.x0);
@@ -2957,7 +3891,7 @@
       const s = Math.min((THUMB_W - pad * 2) / bw, (THUMB_H - pad * 2) / bh, 1.5);
       g.setTransform(s, 0, 0, s, (THUMB_W - bw * s) / 2 - b.x0 * s, (THUMB_H - bh * s) / 2 - b.y0 * s);
       for (const it of nb.items) {
-        if (it.type === 'timing') paintItem(g, it, it.x, it.y, s, false);
+        if (isVis(it)) paintItem(g, it, it.x, it.y, s, false);
         else if (it.type === 'image') paintImage(g, it);
       }
       paintDiagram(g, getter(), () => true, null);
@@ -3042,6 +3976,7 @@
     if (!boardId) return true;
     if (dlg.open) closeDialog();
     if (isEditing()) closeEditor();
+    if (mmOpen()) closeMind();
     clearLasso();
     selId = null;
     closePop();
@@ -3760,7 +4695,7 @@
   function itemVisual(item) {
     let e = itemImgs.get(item);
     if (e) return e;
-    const { svg, w, h } = buildExport(item.doc, item.doc.slotW);
+    const { svg, w, h } = item.type === 'mindmap' ? buildMindSVG(item.doc) : buildExport(item.doc, item.doc.slotW);
     const img = new Image();
     e = { img, w, h, ready: false };
     const entry = e;
@@ -3778,11 +4713,11 @@
     return e;
   }
 
-  // 找時序圖卡片（方塊與箭頭另外由 hitDiagram 找）
+  // 找時序圖、心智圖卡片（方塊與箭頭另外由 hitDiagram 找）
   function itemAt(px, py) {
     for (let i = nb.items.length - 1; i >= 0; i--) {
       const it = nb.items[i];
-      if (it.type !== 'timing') continue;
+      if (!isVis(it)) continue;
       const e = itemVisual(it);
       if (px >= it.x && px <= it.x + e.w && py >= it.y && py <= it.y + e.h) return it;
     }
@@ -3841,13 +4776,13 @@
 
   // 時序圖與圖片（「卡片」）：依陣列順序疊放，都在方塊、箭頭、手寫之下
   function paintCard(c, it, k) {
-    if (it.type === 'timing') paintItem(c, it, it.x, it.y, k, true);
+    if (isVis(it)) paintItem(c, it, it.x, it.y, k, true);
     else if (it.type === 'image') paintImage(c, it);
   }
 
   // 任何項目的外框（頁面座標）
   function itemBox(it, get) {
-    if (it.type === 'timing') {
+    if (isVis(it)) {
       const e = itemVisual(it);
       return { x0: it.x, y0: it.y, x1: it.x + e.w, y1: it.y + e.h };
     }
@@ -3859,7 +4794,7 @@
   function cardAt(px, py) {
     for (let i = nb.items.length - 1; i >= 0; i--) {
       const it = nb.items[i];
-      if (it.type !== 'timing' && it.type !== 'image') continue;
+      if (!isVis(it) && it.type !== 'image') continue;
       const b = itemBox(it);
       if (px >= b.x0 && px <= b.x1 && py >= b.y0 && py <= b.y1) return it;
     }
@@ -3883,7 +4818,7 @@
     const v = V();
     const out = [];
     for (const it of nb.items) {
-      if (it.type !== 'timing') continue;
+      if (!isVis(it)) continue;
       const e = itemVisual(it);
       const moving = act && act.kind === 'move' && act.item === it;
       // 用套索拖曳時，按鈕跟著時序圖走
@@ -3893,6 +4828,15 @@
       const k = v.k;
       const sx0 = (x - v.x) * k;
       const sy0 = (y - v.y) * k;
+      // 心智圖：左邊的主題可能排到卡片的角落，按鈕放在卡片左上角的外面（像標籤）；縮得很小就換小按鈕
+      if (it.type === 'mindmap') {
+        const r = e.w * k >= BADGE_W ? { x: sx0, y: sy0 - BADGE_H - 4, w: BADGE_W, h: BADGE_H }
+          : { x: sx0, y: sy0 - BADGE_S - 4, w: BADGE_S, h: BADGE_S, mini: true };
+        r.id = it.id;
+        if (r.x + r.w < 0 || r.x > cssW || r.y + r.h < 0 || r.y > cssH) continue;
+        out.push(r);
+        continue;
+      }
       const titled = !!it.doc.title;
       // 放在左上角。
       // 1. 放得下完整按鈕：沒標題時放在訊號名稱欄上方（卡片頂端到刻度列底）；
@@ -4000,7 +4944,7 @@
     drawGrid(c, vw);
     c.setTransform(dpr * k, 0, 0, dpr * k, -x * dpr * k, -y * dpr * k);
     for (const it of nb.items) {
-      if (it.type !== 'timing' && it.type !== 'image') continue;
+      if (!isVis(it) && it.type !== 'image') continue;
       if (act && act.kind === 'move' && act.item === it) continue;
       if (drag && drag.hide.has(it.id)) continue;
       const b = itemBox(it);
@@ -4528,7 +5472,7 @@
       const get = getter();
       for (const o of drag.map.values()) {
         if (o.type === 'image') paintImage(sctx, o);
-        else if (o.type === 'timing') paintItem(sctx, o, o.x, o.y, k, true);
+        else if (isVis(o)) paintItem(sctx, o, o.x, o.y, k, true);
       }
       paintDiagram(sctx, get, (it) => drag.hide.has(it.id), null, drag.extra);
     }
@@ -5196,7 +6140,7 @@
 
   function paintDiagram(c, get, filter, view, extra) {
     const list = [];
-    for (const it of nb.items) if (it.type !== 'timing' && filter(it)) list.push(get(it.id) || it);
+    for (const it of nb.items) if (!isVis(it) && filter(it)) list.push(get(it.id) || it);
     for (const it of extra || []) list.push(it);
     for (const s of list) {
       if (s.type !== 'shape') continue;
@@ -5352,7 +6296,7 @@
     if (!selId || tool() !== 'select') return;
     const get = getter();
     const o = get(selId);
-    if (!o || o.type === 'timing') return;
+    if (!o || isVis(o)) return;
     const k = V().k;
     c.save();
     c.strokeStyle = '#1f6feb';
@@ -5386,7 +6330,7 @@
       return;
     }
     const o = selId && !act && tool() === 'select' ? nb.items.find((x) => x.id === selId) : null;
-    if (!o || o.type === 'timing') {
+    if (!o || isVis(o)) {
       if (!selBar.hidden) selBar.hidden = true;
       return;
     }
@@ -5451,7 +6395,7 @@
 
   function deleteSelected() {
     const o = nb.items.find((x) => x.id === selId);
-    if (!o || o.type === 'timing') return;
+    if (!o || isVis(o)) return;
     const get = getter();
     let items = nb.items.filter((x) => x.id !== o.id);
     if (o.type === 'shape') items = items.map((a) => detachFrom(a, o.id, get));
@@ -5461,7 +6405,7 @@
 
   function duplicateSelected() {
     const o = nb.items.find((x) => x.id === selId);
-    if (!o || o.type === 'timing') return;
+    if (!o || isVis(o)) return;
     let copy;
     if (o.type !== 'arrow') {
       copy = { ...o, id: uid(), x: o.x + 24, y: o.y + 24 };
@@ -5597,7 +6541,7 @@
 
   function openLabelDialog(id, opt = {}) {
     const o = nb.items.find((x) => x.id === id);
-    if (!o || o.type === 'timing' || o.type === 'image') return;
+    if (!o || isVis(o) || o.type === 'image') return;
     const what = o.type === 'arrow' ? '箭頭' : SHAPES[o.k].name;
     openDialog({
       title: `${what}的文字`,
@@ -5645,7 +6589,7 @@
 
   function openStyleDialog(id) {
     const o = nb.items.find((x) => x.id === id);
-    if (!o || o.type === 'timing') return;
+    if (!o || isVis(o)) return;
     const palette = o.k === 'sticky' ? STICKY_COLORS : COLORS;
     let color = o.c || palette[0];
     let straighten = false;
@@ -5873,7 +6817,8 @@
     const shapes = all.filter((x) => x.k !== 'text');
     const notes = all.filter((x) => x.k === 'text' && x.t);
     const arrows = nb.items.filter((x) => x.type === 'arrow');
-    if (!shapes.length && !arrows.length && !notes.length) return '';
+    const minds = nb.items.filter((x) => x.type === 'mindmap').sort((a, b) => (a.y - b.y) || (a.x - b.x));
+    if (!shapes.length && !arrows.length && !notes.length && !minds.length) return '';
     const names = new Map();
     const count = {};
     for (const s of all) {
@@ -5904,6 +6849,10 @@
       section('文字標註：');
       for (const s of notes) out.push(`- ${s.t.replace(/\n/g, ' ')}`);
     }
+    for (const m of minds) {
+      section('心智圖（第一行是中央主題，往下每縮一層多兩格）：');
+      out.push(mmOutline(m.doc));
+    }
     const timing = nb.items.filter((x) => x.type === 'timing').length;
     if (timing) section(`另有 ${timing} 張時序圖；在時序圖編輯器按「複製文字」可以取得 WaveDrom。`);
     if (nb.items.some((x) => x.type === 'image')) section('另有匯入的圖片，文字裡看不到；需要時請一起附上「拷貝整頁圖片」。');
@@ -5929,10 +6878,10 @@
   function copyDiagramText() {
     const text = diagramText();
     if (!text) {
-      flash('筆記裡還沒有方塊或箭頭。');
+      flash('筆記裡還沒有方塊、箭頭或心智圖。');
       return;
     }
-    copyText(text, '已複製方塊與連線的文字，可以直接貼給 Claude。', '方塊與連線');
+    copyText(text, '已複製方塊、連線與心智圖的文字，可以直接貼給 Claude。', '方塊、連線與心智圖');
   }
 
   // =====================================================================
@@ -6115,7 +7064,7 @@
   });
 
   document.addEventListener('paste', (e) => {
-    if (isEditing() || dlg.open || galleryOpen) return;
+    if (isEditing() || mmOpen() || dlg.open || galleryOpen) return;
     if (e.target && e.target.matches && e.target.matches('input, textarea, select')) return;
     const files = [...((e.clipboardData && e.clipboardData.items) || [])]
       .filter((i) => i.kind === 'file' && i.type.startsWith('image/'))
@@ -6128,7 +7077,7 @@
 
   const hasFiles = (e) => e.dataTransfer && [...e.dataTransfer.types].includes('Files');
   stage.addEventListener('dragover', (e) => {
-    if (isEditing() || !hasFiles(e)) return;
+    if (isEditing() || mmOpen() || !hasFiles(e)) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = 'copy';
     dropHint.hidden = false;
@@ -6138,7 +7087,7 @@
   });
   stage.addEventListener('drop', (e) => {
     dropHint.hidden = true;
-    if (isEditing() || !hasFiles(e)) return;
+    if (isEditing() || mmOpen() || !hasFiles(e)) return;
     e.preventDefault();
     const files = [...e.dataTransfer.files].filter((f) => f.type.startsWith('image/') || /\.svg$/i.test(f.name));
     if (!files.length) {
@@ -6236,7 +7185,7 @@
   // 移動後的副本；時序圖沿用原本畫好的圖，不用每一格重畫
   function shiftItem(o, dx, dy) {
     const n = movedCopy(o, dx, dy);
-    if (o.type === 'timing') {
+    if (isVis(o)) {
       const cached = itemImgs.get(o);
       if (cached) itemImgs.set(n, cached);
     }
@@ -6291,7 +7240,7 @@
         copies.push(n);
       } else {
         const n = { ...movedCopy(it, D, D), id: idMap.get(it.id) };
-        if (it.type === 'timing') n.doc = deepCopy(it.doc);
+        if (isVis(it)) n.doc = deepCopy(it.doc);
         copies.push(n);
       }
     }
@@ -7430,7 +8379,7 @@
       const get = getter();
       // 先看是不是按在選取物件的控制點：四角、箭頭兩端、箭頭中間
       const cur = selId && nb.items.find((x) => x.id === selId);
-      if (cur && cur.type !== 'timing') {
+      if (cur && !isVis(cur)) {
         const h = handleAt(cur, q, get);
         if (h && h.kind === 'corner' && cur.type !== 'arrow') {
           act = { ...common, kind: 'resize', item: cur, corner: h.i, moved: false };
@@ -7442,7 +8391,7 @@
         }
       }
       const it = hitDiagram(q, get) || cardAt(q.x, q.y);
-      if (it && it.type === 'timing') {
+      if (it && isVis(it)) {
         selId = null;
         act = { ...common, kind: 'move', item: it, ox: it.x, oy: it.y, qx: q.x, qy: q.y, x: it.x, y: it.y, moved: false };
         baseDirty = true;
@@ -7637,7 +8586,7 @@
       } else {
         baseDirty = true;
         scheduleDraw();
-        if (!cancelled) openEditor(a.item.id);
+        if (!cancelled) openCard(a.item.id);
       }
     } else if (a.kind === 'arrow') {
       drag = null;
@@ -7836,7 +8785,7 @@
       const b = badgeDown;
       badgeDown = null;
       scheduleDraw();
-      if (e.type === 'pointerup' && badgeAt(e.clientX, e.clientY) === b.id) openEditor(b.id);
+      if (e.type === 'pointerup' && badgeAt(e.clientX, e.clientY) === b.id) openCard(b.id);
       return;
     }
     const p = cp.get(e.pointerId);
@@ -7868,7 +8817,7 @@
         const hit = tool() === 'arrow' ? hitDiagram(q, getter()) : null;
         const it = hit ? null : itemAt(q.x, q.y);
         if (hit) openLabelDialog(hit.id);
-        else if (it) openEditor(it.id);
+        else if (it) openCard(it.id);
       }
     }
   }
@@ -8047,7 +8996,7 @@
 
   function ebFire() {
     if (!ui.eraserBack || ui.mode !== 'draw' || ui.skTool !== 'eraser') return;
-    if (act || ebDown.size || !pop.hidden || galleryOpen || isEditing()) {
+    if (act || ebDown.size || !pop.hidden || galleryOpen || isEditing() || mmOpen()) {
       ebArm();
       return;
     }
@@ -8183,12 +9132,12 @@
   function openShareMenu(anchor) {
     openPop(anchor, [
       { label: '拷貝整頁圖片（貼給 Claude）', run: copyPageImage },
-      { label: '複製方塊與連線的文字（貼給 Claude）', run: copyDiagramText },
+      { label: '複製圖的文字（貼給 Claude）', run: copyDiagramText },
       { label: '整頁匯出 PNG', run: guarded(exportPagePNG) },
       { label: '儲存筆記檔', run: guarded(saveNotebookFile) },
       { label: '加入筆記檔到這本白板', run: () => mergeInput.click() },
       { label: '開啟筆記檔（開成新的白板）', run: () => fileInput.click() },
-    ], '方塊與連線的文字讓 Claude 不用辨識圖片；時序圖在編輯器裡按「複製文字」。');
+    ], '「複製圖的文字」寫出方塊、連線與心智圖，Claude 不用辨識圖片；時序圖在編輯器裡按「複製文字」。');
   }
 
   function openZoomMenu(anchor) {
@@ -8279,9 +9228,17 @@
     renderRail();
   }
 
-  function insertTiming() {
-    const d = blankDoc();
-    const probe = { id: uid(), type: 'timing', x: 0, y: 0, doc: d };
+  function openCard(id) {
+    const it = nb.items.find((x) => x.id === id);
+    if (it && it.type === 'mindmap') openMind(id);
+    else openEditor(id);
+  }
+
+  const insertTiming = () => insertCard({ id: uid(), type: 'timing', x: 0, y: 0, doc: blankDoc() });
+  const insertMind = () => insertCard({ id: uid(), type: 'mindmap', x: 0, y: 0, doc: mmBlank() });
+
+  // 在畫面中間放一張新卡片（時序圖或心智圖），打開編輯器
+  function insertCard(probe) {
     const e = itemVisual(probe);
     const v = V();
     const cx = v.x + cssW / v.k / 2;
@@ -8306,7 +9263,7 @@
       viewChanged();
       saveUISoon();
     }
-    openEditor(item.id);
+    openCard(item.id);
   }
 
   const nbBase = () => safeName(nb.title, 'TimingPad筆記');
@@ -8322,7 +9279,7 @@
     if (!b) throw new Error('筆記還是空的');
     const pick = (it) => !only || only.ids.has(it.id) ||
       (it.type === 'arrow' && it.a1 && it.a2 && only.ids.has(it.a1.id) && only.ids.has(it.a2.id));
-    await Promise.all(nb.items.map((it) => (it.type === 'timing' ? itemVisual(it).promise
+    await Promise.all(nb.items.map((it) => (isVis(it) ? itemVisual(it).promise
       : it.type === 'image' ? imageEntry(it.src).promise : null)));
     const pad = 30;
     const w = b.x1 - b.x0 + pad * 2;
@@ -8337,7 +9294,7 @@
     g.setTransform(scale, 0, 0, scale, (pad - b.x0) * scale, (pad - b.y0) * scale);
     for (const it of nb.items) {
       if (!pick(it)) continue;
-      if (it.type === 'timing') paintItem(g, it, it.x, it.y, 1, false);
+      if (isVis(it)) paintItem(g, it, it.x, it.y, 1, false);
       else if (it.type === 'image') paintImage(g, it);
     }
     paintDiagram(g, getter(), pick, null);
@@ -8528,6 +9485,7 @@
     $('#palMore').addEventListener('click', (e) => openMoreMenu(e.currentTarget));
     $('#markupBtn').addEventListener('click', () => setMode(ui.mode === 'draw' ? 'select' : 'draw'));
     $('#addTiming').addEventListener('click', insertTiming);
+    $('#addMind').addEventListener('click', insertMind);
     $('#addImage').addEventListener('click', (e) => openImageMenu(e.currentTarget));
     $('#addShape').addEventListener('click', (e) => openShapeGallery(e.currentTarget));
     $('#addSticky').addEventListener('click', () => insertShape('sticky'));
@@ -8569,6 +9527,10 @@
     if (mod && k === 's') {
       e.preventDefault();
       guarded(saveNotebookFile)();
+      return;
+    }
+    if (mmOpen()) {
+      mindKey(e);
       return;
     }
     if (isEditing()) {
@@ -8641,6 +9603,7 @@
 
   const flushSave = () => {
     if (isEditing()) syncEditor();
+    if (mmOpen()) mmSync();
     nbSaveNow();
     saveUI();
     if (thumbDirty && boardId) saveThumb();
@@ -8666,7 +9629,7 @@
         try {
           recent = Date.now() - Number(sessionStorage.getItem('tp-reloaded') || 0) < 15000;
         } catch { /* 略過 */ }
-        if (!usedSinceLoad && !isEditing() && !recent) {
+        if (!usedSinceLoad && !isEditing() && !mmOpen() && !recent) {
           try {
             sessionStorage.setItem('tp-reloaded', String(Date.now()));
           } catch { /* 略過 */ }

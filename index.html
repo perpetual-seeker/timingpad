@@ -37,6 +37,9 @@
       <button type="button" id="addTiming" class="ic" title="插入時序圖" aria-label="插入時序圖">
         <svg viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="16" rx="3"/><path d="M5.5 14.5h2.7V9.5h3.6v5h3.6v-5h3.1"/></svg>
       </button>
+      <button type="button" id="addMind" class="ic" title="插入心智圖" aria-label="插入心智圖">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.3"/><circle cx="4.3" cy="5.8" r="2.1"/><circle cx="19.7" cy="5.8" r="2.1"/><circle cx="4.3" cy="18.2" r="2.1"/><circle cx="19.7" cy="18.2" r="2.1"/><path d="M9.5 10 6 7.2M14.5 10 18 7.2M9.5 14 6 16.8M14.5 14 18 16.8"/></svg>
+      </button>
       <button type="button" id="addShape" class="ic" title="形狀：方框、狀態、邏輯閘、DFF、MUX" aria-label="形狀">
         <svg viewBox="0 0 24 24"><path d="M14.16 10.5A6 6 0 1 0 10.5 14.16"/><rect x="10.5" y="10.5" width="10.5" height="10.5" rx="2.2"/></svg>
       </button>
@@ -266,6 +269,56 @@
   </main>
 
   <footer id="edHint" class="hint"></footer>
+</div>
+
+<div id="mmEditor" role="dialog" aria-label="心智圖編輯器">
+  <header id="mmToolbar">
+    <div class="tb-group">
+      <button type="button" id="mmDone" class="primary" title="回到筆記（Esc）">完成</button>
+    </div>
+    <div class="tb-group">
+      <button type="button" id="mmAddChild" data-mm-need="any" data-keep-focus title="在選取的主題下面加一個子主題（Tab）">＋子主題</button>
+      <button type="button" id="mmAddSib" data-mm-need="any" data-keep-focus title="在選取的主題後面加一個同層主題（Enter）">＋同層</button>
+      <button type="button" id="mmDel" data-mm-need="nonroot" title="刪除選取的主題和底下的子主題（Delete）">刪主題</button>
+    </div>
+    <div class="tb-group">
+      <button type="button" id="mmUp" data-mm-need="up" data-keep-focus title="往前移">上移</button>
+      <button type="button" id="mmDown" data-mm-need="down" data-keep-focus title="往後移">下移</button>
+      <button type="button" id="mmOut" data-mm-need="out" data-keep-focus title="升一層：變成上一層主題的同層（Shift+Tab）">升層</button>
+      <button type="button" id="mmIn" data-mm-need="in" data-keep-focus title="降一層：變成前一個主題的子主題">降層</button>
+    </div>
+    <div class="tb-group">
+      <button type="button" id="mmColor" data-mm-need="nonroot" title="換整個分支的顏色">顏色</button>
+      <button type="button" id="mmIcon" data-mm-need="any" title="在主題加上圖示">圖示</button>
+      <button type="button" id="mmOutlineBtn" title="用縮排文字看、改整張心智圖；可以貼上條列文字">大綱</button>
+    </div>
+    <div class="tb-group">
+      <button type="button" id="mmUndo" title="復原（Ctrl+Z）">↶ 復原</button>
+      <button type="button" id="mmRedo" title="重做（Ctrl+Y）">↷ 重做</button>
+    </div>
+    <div class="tb-group">
+      <button type="button" id="mmZoomOut" title="縮小（也是放在筆記上的大小）">縮小</button>
+      <button type="button" id="mmZoomIn" title="放大（也是放在筆記上的大小）">放大</button>
+    </div>
+    <div class="tb-group">
+      <button type="button" id="mmCopy" title="複製大綱文字，可以直接貼給 Claude">複製文字</button>
+      <button type="button" id="mmPng">PNG</button>
+      <button type="button" id="mmDeleteMap" class="danger" title="刪除整張心智圖">刪除</button>
+    </div>
+  </header>
+
+  <div id="mmProp">
+    <span class="pb-tip">點一個主題來改文字；點空白處取消選取</span>
+    <span id="mmWhat" class="pb-what"></span>
+    <input id="mmText" type="text" placeholder="主題文字（Apple Pencil 可以直接寫在這裡）"
+      autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="next" aria-label="主題文字">
+  </div>
+
+  <main id="mmBoard">
+    <div id="mmStage"></div>
+  </main>
+
+  <footer id="mmHint" class="hint"></footer>
 </div>
 
 <dialog id="dlg">

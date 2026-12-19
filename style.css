@@ -455,6 +455,70 @@ body.markup #palette { display: flex; }
 }
 body.editing #editor { display: flex; }
 
+/* ================= 心智圖編輯器（全螢幕覆蓋，工具列和時序圖編輯器一樣） ================= */
+#mmEditor {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  display: none;
+  flex-direction: column;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
+  background: #fff;
+}
+body.mm-editing #mmEditor { display: flex; }
+#mmToolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding: 8px 10px;
+  color: #fff;
+  background: var(--chrome);
+}
+#mmToolbar button { color: #fff; background: var(--chrome-2); border-color: var(--chrome-2); }
+#mmToolbar button:active { background: var(--chrome-3); }
+#mmToolbar button.primary { background: var(--ios-blue); border-color: var(--ios-blue); }
+#mmToolbar button.danger { color: #ff6961; }
+#mmProp {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  min-height: 50px;
+  padding: 5px 10px;
+  background: #f4f6f8;
+  border-bottom: 1px solid var(--line);
+}
+#mmProp .pb-tip { font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#mmProp.on { background: #eaf2ff; }
+#mmProp.on .pb-tip { display: none; }
+#mmProp:not(.on) #mmWhat, #mmProp:not(.on) #mmText { display: none; }
+#mmText { flex: 1; min-width: 80px; font-size: 16px; }
+#mmBoard {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: #fff;
+}
+/* 四周留白，讓心智圖可以捲到畫面中間 */
+#mmStage { width: max-content; padding: 38vh 46vw; touch-action: none; }
+#mmStage svg { display: block; }
+#mmStage [data-id] { cursor: pointer; }
+.mm-icons { display: grid; grid-template-columns: repeat(auto-fill, minmax(46px, 1fr)); gap: 6px; margin-bottom: 10px; }
+.mm-icons button { min-height: 46px; padding: 0; font-size: 22px; }
+.mm-icons button.on { border-color: var(--accent); background: #eaf2ff; }
+.mm-sw { flex-wrap: wrap; margin-bottom: 10px; }
+.mm-sw .sw { width: 38px; min-width: 38px; height: 38px; min-height: 38px; }
+textarea.mm-outline {
+  min-height: 340px;
+  font-family: ui-monospace, Menlo, Consolas, "Courier New", monospace;
+  font-size: 15px;
+  font-variant-ligatures: none;
+  tab-size: 2;
+}
+
 /* 編輯器的工具列也用深色，跟筆記一致 */
 #toolbar {
   display: flex;
