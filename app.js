@@ -17,7 +17,7 @@
 'use strict';
 (() => {
   // ---------- 常數 ----------
-  const APP_VERSION = '0.9.0';
+  const APP_VERSION = '0.10.0';
   const NB_KEY = 'timingpad.notebook.v2';
   const UI_KEY = 'timingpad.ui.v2';
   const OLD_DOC_KEY = 'timingpad.doc.v1';
@@ -52,6 +52,13 @@
   const stage = $('#stage');
   const canvas = $('#sketchCanvas');
   const sctx = canvas.getContext('2d');
+  // 墨水層：正在寫的那一筆
+  const inkLayer = $('#inkLayer');
+  const ink = $('#inkCanvas');
+  const ictx = ink.getContext('2d');
+  const tip = $('#tipCanvas');
+  const tctx = tip.getContext('2d');
+  const diagEl = $('#diag');
   const hintEl = $('#hint');
   const zoomBtn = $('#zoomBtn');
   // 編輯器
@@ -504,10 +511,12 @@
     eraser: { m: 'pixel', s: 2 },  // m：'pixel' 像素橡皮擦（擦掉碰到的部分）｜'object' 物件橡皮擦（整條刪除）
     penOnly: false,
     penSeen: false,
+    predict: true,         // 筆尖預測：墨水往前多畫一小段，補上畫面延遲
     grid: true,
     view: { x: 0, y: 0, k: 1 },
   };
   let firstRun = false;
+  let usedSinceLoad = false;   // 這次開啟後有沒有動過筆記（決定新版下載好時能不能直接重新載入）
 
   // 目前實際作用的工具：畫圖模式時是筆盒選的那支筆，其他就是模式本身
   const tool = () => (ui.mode === 'draw' ? ui.skTool : ui.mode);
@@ -521,6 +530,7 @@
       if (typeof o.showSub === 'boolean') ui.showSub = o.showSub;
       if (typeof o.penOnly === 'boolean') ui.penOnly = o.penOnly;
       if (typeof o.penSeen === 'boolean') ui.penSeen = o.penSeen;
+      if (typeof o.predict === 'boolean') ui.predict = o.predict;
       if (['draw', 'select', 'arrow'].includes(o.mode)) ui.mode = o.mode;
       else if (o.markup === false || o.skTool === 'select') ui.mode = 'select';   // 舊版的設定
       if (['end', 'both', 'none'].includes(o.arrowHd)) ui.arrowHd = o.arrowHd;
@@ -562,6 +572,7 @@
         eraser: ui.eraser,
         penOnly: ui.penOnly,
         penSeen: ui.penSeen,
+        predict: ui.predict,
         grid: ui.grid,
         view: ui.view,
       }));
@@ -1722,11 +1733,13 @@
       });
   }
 
-  // 停筆一下才存；Pencil 按著的時候不存，免得寫字中途卡一下。一直沒停筆也最多 15 秒存一次（在兩筆之間）
+  // 停筆 0.8 秒才存；Pencil 按著的時候不存，免得寫字中途卡一下。
+  // 一直沒停筆：超過 15 秒就改成等 0.35 秒的空檔（字和字之間），超過 60 秒就不等了
   function nbSaveSoon() {
     clearTimeout(nbSaveTimer);
     if (!unsavedSince) unsavedSince = performance.now();
-    nbSaveTimer = setTimeout(nbSaveIdle, performance.now() - unsavedSince > 15000 ? 0 : 800);
+    const waited = performance.now() - unsavedSince;
+    nbSaveTimer = setTimeout(nbSaveIdle, waited > 60000 ? 0 : waited > 15000 ? 350 : 800);
   }
 
   function nbSaveIdle() {
@@ -1796,6 +1809,7 @@
   }
 
   function pushNbHistory(entry) {
+    usedSinceLoad = true;
     nbHistory.push(entry);
     if (nbHistory.length > MAX_HISTORY) nbHistory.shift();
     nbFuture = [];
@@ -1821,12 +1835,24 @@
       const { x, y, k } = baseView;
       c.setTransform(dpr * k, 0, 0, dpr * k, -x * dpr * k, -y * dpr * k);
       paintStroke(c, s);
+      // 主畫面只更新這一筆的範圍
+      const b = strokeBounds(s);
+      const f = dpr * k;
+      scheduleDrawRect({
+        x0: Math.floor((b.x0 - x) * f) - 2,
+        y0: Math.floor((b.y0 - y) * f) - 2,
+        x1: Math.ceil((b.x1 - x) * f) + 2,
+        y1: Math.ceil((b.y1 - y) * f) + 2,
+      });
     } else {
       baseDirty = true;
+      scheduleDraw();
     }
-    scheduleDraw();
     nbSaveSoon();
-    renderRail();
+    // 每一筆都會經過這裡：只更新復原、重做按鈕，不重排整個筆盒
+    $('#skUndo').disabled = false;
+    $('#undoTop').disabled = false;
+    $('#skRedo').disabled = true;
   }
 
   function nbChanged(keepBase) {
@@ -1879,9 +1905,11 @@
   let itemImgs = new WeakMap();
   const V = () => ui.view;
 
+  // 畫布在視窗裡的位置。寫字中每個取樣點都要換算，沿用下筆時量到的，不每個點重新量
+  let stageRect = { left: 0, top: 0 };
   function toPage(cx, cy) {
-    const r = canvas.getBoundingClientRect();
-    return { x: (cx - r.left) / V().k + V().x, y: (cy - r.top) / V().k + V().y };
+    if (!(act && act.kind === 'draw')) stageRect = canvas.getBoundingClientRect();
+    return { x: (cx - stageRect.left) / V().k + V().x, y: (cy - stageRect.top) / V().k + V().y };
   }
 
   function setPageTransform(c) {
@@ -2399,11 +2427,410 @@
     baseDirtyRect = null;
   }
 
+  // =====================================================================
+  //  筆記：墨水層（正在寫的那一筆）
+  //   寫字中不重畫主畫面：新的線段直接疊在墨水層上，每次事件只畫新增的部分。
+  //   還沒定案的尾巴（最後半段）和預測的筆尖位置，畫在跟著筆尖移動的小畫布上，每次清掉重畫。
+  //   抬筆後這一筆畫進底圖，主畫面更新完才把墨水層清掉，中間不會閃。
+  // =====================================================================
+  const TIP = 256;          // 筆尖小畫布的邊長（CSS 像素）
+  let live = null;          // { s, view, done, ex, ey, er, pred }：done 是已經定案、畫上墨水層的段數
+  let inkBox = null;        // 墨水層上有墨水的範圍（裝置像素）
+  let inkStale = false;     // 墨水層上留著已經抬筆的筆畫，等主畫面更新後清掉
+
+  const inkMargin = (s) => (s.w * (s.pr ? 1.5 : 1)) / 2;
+
+  // ox、oy：畫布左上角在舞台上的位置（CSS 像素）
+  function inkTransform(c, view, ox, oy) {
+    const m = dpr * view.k;
+    c.setTransform(m, 0, 0, m, -(view.x * view.k + ox) * dpr, -(view.y * view.k + oy) * dpr);
+  }
+
+  function inkGrow(view, x, y, margin) {
+    const f = view.k * dpr;
+    const dx = (x - view.x) * f;
+    const dy = (y - view.y) * f;
+    const r = margin * f + 3;
+    if (!inkBox) {
+      inkBox = { x0: dx - r, y0: dy - r, x1: dx + r, y1: dy + r };
+    } else {
+      inkBox.x0 = Math.min(inkBox.x0, dx - r);
+      inkBox.y0 = Math.min(inkBox.y0, dy - r);
+      inkBox.x1 = Math.max(inkBox.x1, dx + r);
+      inkBox.y1 = Math.max(inkBox.y1, dy + r);
+    }
+  }
+
+  // 一段二次曲線（起點 a、控制點 c、終點 e，各帶半徑）加進路徑：取樣後相鄰兩點組成四邊形，
+  // 每個取樣點補一個圓。圓和四邊形的繞行方向相同，重疊的地方不會互相抵銷成破洞
+  function addTaper(path, ax, ay, ar, cx, cy, cr, ex, ey, er, step) {
+    const m = Math.max(1, Math.ceil((Math.hypot(cx - ax, cy - ay) + Math.hypot(ex - cx, ey - cy)) / step));
+    let px = ax;
+    let py = ay;
+    let pr = ar;
+    path.moveTo(ax + ar, ay);
+    path.arc(ax, ay, ar, 0, Math.PI * 2);
+    for (let j = 1; j <= m; j++) {
+      const t = j / m;
+      const u = 1 - t;
+      const x = u * u * ax + 2 * u * t * cx + t * t * ex;
+      const y = u * u * ay + 2 * u * t * cy + t * t * ey;
+      const r = u * u * ar + 2 * u * t * cr + t * t * er;
+      const dx = x - px;
+      const dy = y - py;
+      const len = Math.hypot(dx, dy);
+      if (len > 1e-3) {
+        const nx = -dy / len;
+        const ny = dx / len;
+        path.moveTo(px + nx * pr, py + ny * pr);
+        path.lineTo(px - nx * pr, py - ny * pr);
+        path.lineTo(x - nx * r, y - ny * r);
+        path.lineTo(x + nx * r, y + ny * r);
+        path.closePath();
+      }
+      path.moveTo(x + r, y);
+      path.arc(x, y, r, 0, Math.PI * 2);
+      px = x;
+      py = y;
+      pr = r;
+    }
+  }
+
+  // 把已經定案的線段畫上墨水層。第 k 段以第 k 點為控制點，終點是第 k、k+1 點的中點，
+  // 所以最後一段要等下一個點來才定案；final（抬筆）時連最後一段一起畫完
+  function inkAdvance(final) {
+    const L = live;
+    const s = L.s;
+    const p = s.p;
+    const n = p.length / 3;
+    const v = L.view;
+    const mg = inkMargin(s);
+    if (final && n === 1) {
+      inkTransform(ictx, v, 0, 0);
+      ictx.fillStyle = s.c;
+      ictx.beginPath();
+      ictx.arc(p[0], p[1], Math.max(0.5, widthAt(s, 0) / 2), 0, Math.PI * 2);
+      ictx.fill();
+      return;
+    }
+    const lastSeg = final ? n - 1 : n - 2;
+    if (lastSeg <= L.done) return;
+    inkTransform(ictx, v, 0, 0);
+    ictx.fillStyle = s.c;
+    ictx.strokeStyle = s.c;
+    const step = Math.max(0.5, 1.5 / v.k);
+    const path = s.pr ? new Path2D() : null;
+    if (!s.pr) {
+      ictx.lineCap = 'round';
+      ictx.lineJoin = 'round';
+      ictx.lineWidth = s.w;
+      ictx.beginPath();
+      ictx.moveTo(L.ex, L.ey);
+    }
+    for (let k = L.done + 1; k <= lastSeg; k++) {
+      const cx = p[k * 3];
+      const cy = p[k * 3 + 1];
+      const end = k === n - 1;
+      const ex = end ? cx : (cx + p[k * 3 + 3]) / 2;
+      const ey = end ? cy : (cy + p[k * 3 + 4]) / 2;
+      if (s.pr) {
+        const cr = widthAt(s, k) / 2;
+        const er = end ? cr : (cr + widthAt(s, k + 1) / 2) / 2;
+        addTaper(path, L.ex, L.ey, L.er, cx, cy, cr, ex, ey, er, step);
+        L.er = er;
+      } else {
+        ictx.quadraticCurveTo(cx, cy, ex, ey);
+      }
+      L.ex = ex;
+      L.ey = ey;
+      inkGrow(v, cx, cy, mg);
+    }
+    if (s.pr) ictx.fill(path);
+    else ictx.stroke();
+    L.done = lastSeg;
+  }
+
+  // 筆尖小畫布：還沒定案的尾巴（上一段的終點到最新的點）加上預測的筆尖位置
+  function tipDraw(pred) {
+    const L = live;
+    const s = L.s;
+    const p = s.p;
+    const n = p.length / 3;
+    const v = L.view;
+    const lx = p[(n - 1) * 3];
+    const ly = p[(n - 1) * 3 + 1];
+    const tx = Math.round((lx - v.x) * v.k - TIP / 2);
+    const ty = Math.round((ly - v.y) * v.k - TIP / 2);
+    tip.style.transform = `translate(${tx}px, ${ty}px)`;
+    tctx.setTransform(1, 0, 0, 1, 0, 0);
+    tctx.clearRect(0, 0, tip.width, tip.height);
+    inkTransform(tctx, v, tx, ty);
+    tctx.fillStyle = s.c;
+    tctx.strokeStyle = s.c;
+    const lr = Math.max(0.5, widthAt(s, n - 1) / 2);
+    if (n === 1 && !pred.length) {
+      tctx.beginPath();
+      tctx.arc(lx, ly, lr, 0, Math.PI * 2);
+      tctx.fill();
+    } else if (s.pr) {
+      const step = Math.max(0.5, 1.5 / v.k);
+      const path = new Path2D();
+      addTaper(path, L.ex, L.ey, L.er, lx, ly, lr, lx, ly, lr, step);
+      let px = lx;
+      let py = ly;
+      for (const q of pred) {
+        addTaper(path, px, py, lr, q.x, q.y, lr, q.x, q.y, lr, step);
+        px = q.x;
+        py = q.y;
+      }
+      tctx.fill(path);
+    } else {
+      tctx.lineCap = 'round';
+      tctx.lineJoin = 'round';
+      tctx.lineWidth = s.w;
+      tctx.beginPath();
+      tctx.moveTo(L.ex, L.ey);
+      tctx.lineTo(lx, ly);
+      for (const q of pred) tctx.lineTo(q.x, q.y);
+      tctx.stroke();
+    }
+    tipShown = true;
+  }
+
+  let tipShown = false;
+  function tipClear() {
+    if (!tipShown) return;
+    tctx.setTransform(1, 0, 0, 1, 0, 0);
+    tctx.clearRect(0, 0, tip.width, tip.height);
+    tipShown = false;
+  }
+
+  function inkClear() {
+    if (!inkBox) return;
+    const x0 = Math.max(0, Math.floor(inkBox.x0));
+    const y0 = Math.max(0, Math.floor(inkBox.y0));
+    const x1 = Math.min(ink.width, Math.ceil(inkBox.x1));
+    const y1 = Math.min(ink.height, Math.ceil(inkBox.y1));
+    ictx.setTransform(1, 0, 0, 1, 0, 0);
+    if (x1 > x0 && y1 > y0) ictx.clearRect(x0, y0, x1 - x0, y1 - y0);
+    inkBox = null;
+  }
+
+  function inkStart(s, view) {
+    live = { s, view: { ...view }, done: 0, ex: s.p[0], ey: s.p[1], er: Math.max(0.5, widthAt(s, 0) / 2), pred: [] };
+    inkGrow(live.view, s.p[0], s.p[1], inkMargin(s));
+  }
+
+  function inkBegin(s) {
+    const op = s.t === 'hl' ? '0.3' : '1';
+    // 上一筆還留在墨水層、而且透明度不同（螢光筆和筆互換）：先更新主畫面、清掉墨水層
+    if (inkStale && inkLayer.style.opacity !== op) {
+      drawFull = true;
+      drawCanvas();
+    }
+    inkLayer.style.opacity = op;
+    inkStart(s, V());
+    tipDraw(live.pred);
+  }
+
+  // 抬筆：整筆畫完，等主畫面更新後由 inkSync 清掉
+  function inkFinish() {
+    if (!live) return;
+    inkAdvance(true);
+    tipClear();
+    live = null;
+    inkStale = true;
+  }
+
+  function inkAbort() {
+    live = null;
+    tipClear();
+    inkClear();
+    inkStale = false;
+  }
+
+  // 主畫面更新完之後呼叫：清掉已經畫進主畫面的墨水；視角變了也要重畫
+  function inkSync() {
+    const cv = V();
+    const moved = live && (live.view.x !== cv.x || live.view.y !== cv.y || live.view.k !== cv.k);
+    if (!inkStale && !moved) return;
+    inkClear();
+    inkStale = false;
+    if (live) {
+      // 下一筆已經開始（或寫到一半視角變了）：把它從頭畫回墨水層
+      const pred = moved ? [] : live.pred;
+      inkStart(live.s, cv);
+      inkAdvance(false);
+      live.pred = pred;
+      tipDraw(pred);
+    }
+  }
+
+  // 筆尖預測：墨水到畫面上會比筆尖晚幾十毫秒，先往前畫一小段補上，下一次事件再用真的位置取代。
+  // 瀏覽器有給預測（iOS 18.2 起的 Safari、Chrome）就用它的；沒有就用最近的速度自己推
+  function predictTail(e) {
+    if (!ui.predict || !act || !act.hist) return [];
+    const out = [];
+    if (typeof e.getPredictedEvents === 'function') {
+      const evs = e.getPredictedEvents();
+      const h0 = act.hist[act.hist.length - 1];
+      let px = h0 ? h0.x : e.clientX;
+      let py = h0 ? h0.y : e.clientY;
+      let len = 0;
+      for (const pe of evs) {
+        len += Math.hypot(pe.clientX - px, pe.clientY - py);
+        if (len > 48 || out.length >= 8) break;
+        px = pe.clientX;
+        py = pe.clientY;
+        out.push(toPage(px, py));
+      }
+      if (out.length) {
+        dgS.predSrc = '系統';
+        return out;
+      }
+    }
+    const h = act.hist;
+    const n = h.length;
+    if (n < 3) return out;
+    const b = h[n - 1];
+    let i = n - 2;
+    while (i > 0 && b.t - h[i].t < 24) i--;
+    const a = h[i];
+    const dt = b.t - a.t;
+    if (!(dt >= 6 && dt <= 80)) return out;
+    const vx = (b.x - a.x) / dt;
+    const vy = (b.y - a.y) / dt;
+    const sp = Math.hypot(vx, vy);            // CSS 像素／毫秒
+    if (sp < 0.08) return out;                // 慢的時候墨水跟得上，不用預測
+    // 轉彎或正在減速（快收筆）時不預測，免得多出一小段又縮回去
+    const c = h[n - 2];
+    const lx = b.x - c.x;
+    const ly = b.y - c.y;
+    const ll = Math.hypot(lx, ly);
+    const ldt = b.t - c.t;
+    if (ll < 0.3 || (lx * vx + ly * vy) / (ll * sp) < 0.85) return out;
+    if (ldt > 0 && ll / ldt < sp * 0.6) return out;
+    const len = Math.min(sp * 14, 28);
+    out.push(toPage(b.x + (vx / sp) * len, b.y + (vy / sp) * len));
+    dgS.predSrc = '自算';
+    return out;
+  }
+
+  // =====================================================================
+  //  效能診斷：筆盒「…」裡打開，把這台裝置上的實際數字顯示在左上角
+  // =====================================================================
+  let diagOn = false;
+  let diagTimer = 0;
+  // 目前這一筆（或上一筆）的數字
+  let dgS = { t0: 0, t1: 0, moves: 0, pts: 0, delaySum: 0, delayMax: 0, delayN: 0, hSum: 0, hMax: 0, frames: 0, fMax: 0, fLong: 0, predSrc: '', type: '' };
+  const dgT = { down: 0, up: 0, cancel: 0, palm: 0, touchPd: 0, draws: 0, dSum: 0, dMax: 0, fN: 0, fSum: 0, fMax: 0, fLast: 0 };
+  let dgLast = null;
+
+  function diagStrokeStart(type) {
+    dgS = { t0: performance.now(), t1: 0, moves: 0, pts: 0, delaySum: 0, delayMax: 0, delayN: 0, hSum: 0, hMax: 0, frames: 0, fMax: 0, fLong: 0, predSrc: '', type };
+  }
+
+  function diagMove(e, t0, t1) {
+    dgS.moves++;
+    const d = t0 - e.timeStamp;
+    if (d >= 0 && d < 5000) {
+      dgS.delaySum += d;
+      dgS.delayN++;
+      dgS.delayMax = Math.max(dgS.delayMax, d);
+    }
+    dgS.hSum += t1 - t0;
+    dgS.hMax = Math.max(dgS.hMax, t1 - t0);
+  }
+
+  function diagFrame(t) {
+    if (!diagOn) return;
+    if (dgT.fLast) {
+      const d = t - dgT.fLast;
+      dgT.fN++;
+      dgT.fSum += d;
+      dgT.fMax = Math.max(dgT.fMax, d);
+      if (act && act.kind === 'draw') {
+        dgS.frames++;
+        dgS.fMax = Math.max(dgS.fMax, d);
+        if (d > 25) dgS.fLong++;
+      }
+    }
+    dgT.fLast = t;
+    requestAnimationFrame(diagFrame);
+  }
+
+  function diagText() {
+    const f1 = (v) => (Math.round(v * 10) / 10).toFixed(1);
+    let pts = 0;
+    for (const s of nb.strokes) pts += s.p.length / 3;
+    const fps = dgT.fN ? 1000 / (dgT.fSum / dgT.fN) : 0;
+    const coal = typeof PointerEvent !== 'undefined' && 'getCoalescedEvents' in PointerEvent.prototype;
+    const predApi = typeof PointerEvent !== 'undefined' && 'getPredictedEvents' in PointerEvent.prototype;
+    const lines = [
+      `TimingPad v${APP_VERSION}  診斷`,
+      `螢幕 ${cssW}×${cssH} @${dpr}x  畫布 ${canvas.width}×${canvas.height}`,
+      `筆畫 ${nb.strokes.length}  點 ${pts}  整頁重畫 ${f1(lastRebuildMs)} ms`,
+      `存檔 ${useIdb ? 'IndexedDB' : 'localStorage'}${storageFull ? '（存不進去）' : ''}`,
+      `合併事件 ${coal ? '有' : '無'}  系統預測 ${predApi ? '有' : '無'}  預測 ${ui.predict ? '開' : '關'}`,
+      `畫面更新 ${Math.round(fps)} Hz，最慢一格 ${Math.round(dgT.fMax)} ms`,
+      `主畫面重畫 ${dgT.draws} 次，平均 ${f1(dgT.draws ? dgT.dSum / dgT.draws : 0)} 最慢 ${f1(dgT.dMax)} ms`,
+    ];
+    const s = dgLast;
+    if (s) {
+      const dur = Math.max(1, s.t1 - s.t0);
+      lines.push(
+        `── 上一筆（${s.type}）──`,
+        `時間 ${Math.round(dur)} ms  事件 ${s.moves}（${Math.round((s.moves * 1000) / dur)}/秒）  取樣 ${s.pts}（${Math.round((s.pts * 1000) / dur)}/秒）`,
+        s.delayN ? `事件延遲 平均 ${f1(s.delaySum / s.delayN)} 最大 ${f1(s.delayMax)} ms` : '事件延遲 量不到',
+        `每次處理 平均 ${f1(s.moves ? s.hSum / s.moves : 0)} 最大 ${f1(s.hMax)} ms`,
+        `畫面 最慢一格 ${Math.round(s.fMax)} ms，超過 25 ms 的有 ${s.fLong} 格`,
+        `預測來源 ${s.predSrc || '沒用到'}`,
+      );
+    }
+    lines.push(
+      '── 累計 ──',
+      `下筆 ${dgT.down}  抬筆 ${dgT.up}  取消 ${dgT.cancel}  手掌忽略 ${dgT.palm}  擋觸控預設 ${dgT.touchPd}`,
+    );
+    return lines.join('\n');
+  }
+
+  function diagRender() {
+    diagEl.textContent = diagText();
+    // 每秒重算一次畫面更新率
+    dgT.fN = 0;
+    dgT.fSum = 0;
+    dgT.fMax = 0;
+  }
+
+  function setDiag(on) {
+    diagOn = on;
+    diagEl.hidden = !on;
+    clearInterval(diagTimer);
+    if (on) {
+      dgT.fLast = 0;
+      requestAnimationFrame(diagFrame);
+      diagRender();
+      diagTimer = setInterval(diagRender, 1000);
+    }
+  }
+
   function drawCanvas() {
     drawQueued = false;
     if (!cssW || !cssH) return;
+    const tD = diagOn ? performance.now() : 0;
     const cv = V();
     const moved = !baseView || baseView.x !== cv.x || baseView.y !== cv.y || baseView.k !== cv.k;
+    // 只有一小塊變了（剛抬筆的那一筆）：主畫面只更新那一塊
+    const clip = !drawFull && !baseDirty && !moved ? drawRectPending : null;
+    drawFull = false;
+    drawRectPending = null;
+    sctx.save();
+    if (clip) {
+      sctx.setTransform(1, 0, 0, 1, 0, 0);
+      sctx.beginPath();
+      sctx.rect(clip.x0, clip.y0, clip.x1 - clip.x0, clip.y1 - clip.y0);
+      sctx.clip();
+    }
     // 捲動、縮放中：整頁重畫得快就每一格重畫；重畫慢（字很多）就先把舊底圖平移縮放頂著，停下來才重畫
     let t0 = 0;
     if (baseDirty || (moved && !slowBase())) {
@@ -2459,7 +2886,6 @@
       sctx.strokeStyle = '#1f6feb';
       sctx.stroke();
     }
-    if (act && act.kind === 'draw') paintStroke(sctx, act.s, true);
     if (hover && tool() === 'eraser') {
       sctx.beginPath();
       sctx.arc(hover.x, hover.y, eraseR(), 0, Math.PI * 2);
@@ -2470,10 +2896,31 @@
     drawSelection(sctx);
     drawLasso(sctx);
     drawBadges(sctx);
+    sctx.restore();
     updateSelBar();
+    inkSync();
+    if (tD) {
+      const d = performance.now() - tD;
+      dgT.draws++;
+      dgT.dSum += d;
+      dgT.dMax = Math.max(dgT.dMax, d);
+    }
   }
 
+  let drawFull = true;          // 下一次要重畫整個主畫面
+  let drawRectPending = null;   // 否則只重畫這一塊（裝置像素）
+
   function scheduleDraw() {
+    drawFull = true;
+    if (drawQueued) return;
+    drawQueued = true;
+    requestAnimationFrame(drawCanvas);
+  }
+
+  function scheduleDrawRect(b) {
+    drawRectPending = drawRectPending
+      ? { x0: Math.min(drawRectPending.x0, b.x0), y0: Math.min(drawRectPending.y0, b.y0), x1: Math.max(drawRectPending.x1, b.x1), y1: Math.max(drawRectPending.y1, b.y1) }
+      : { ...b };
     if (drawQueued) return;
     drawQueued = true;
     requestAnimationFrame(drawCanvas);
@@ -2506,7 +2953,20 @@
     canvas.height = Math.max(1, Math.round(cssH * dpr));
     canvas.style.width = `${cssW}px`;
     canvas.style.height = `${cssH}px`;
+    ink.width = canvas.width;
+    ink.height = canvas.height;
+    ink.style.width = `${cssW}px`;
+    ink.style.height = `${cssH}px`;
+    tip.width = Math.round(TIP * dpr);
+    tip.height = Math.round(TIP * dpr);
+    tip.style.width = `${TIP}px`;
+    tip.style.height = `${TIP}px`;
+    // 改大小會清空畫布：寫到一半的那一筆由 inkSync 重畫
+    inkBox = null;
+    tipShown = false;
+    if (live) inkStale = true;
     baseDirty = true;
+    drawFull = true;
     drawCanvas();
   }
 
@@ -4389,16 +4849,33 @@
       // 只有「筆」會隨 Pencil 的力道變粗細；單線筆和螢光筆粗細固定
       s: { t, c: ts.c, w: hl ? bw * 4 : bw, pr: t === 'pen' && e.pointerType === 'pen' ? 1 : 0, p: [] },
     };
+    act.hist = [{ x: e.clientX, y: e.clientY, t: e.timeStamp }];
     addPoint(e, e.pointerType);
-    scheduleDraw();
+    if (diagOn) diagStrokeStart(e.pointerType);
+    inkBegin(act.s);
   }
 
   function moveAct(e) {
     const v = V();
     if (act.kind === 'draw') {
       const evs = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [];
-      for (const ce of evs.length ? evs : [e]) addPoint(ce, e.pointerType);
-      scheduleDraw();
+      const h = act.hist;
+      for (const ce of evs) {
+        addPoint(ce, e.pointerType);
+        h.push({ x: ce.clientX, y: ce.clientY, t: ce.timeStamp });
+      }
+      // 合併事件不一定包含最新的位置，補上這個事件本身（重複的點會被濾掉）
+      addPoint(e, e.pointerType);
+      const lh = h[h.length - 1];
+      if (lh.x !== e.clientX || lh.y !== e.clientY) h.push({ x: e.clientX, y: e.clientY, t: e.timeStamp });
+      if (h.length > 16) h.splice(0, h.length - 16);
+      dgS.pts += evs.length || 1;
+      // 不重畫主畫面：新的線段疊上墨水層，尾巴和預測畫在筆尖小畫布
+      if (live) {
+        inkAdvance(false);
+        live.pred = predictTail(e);
+        tipDraw(live.pred);
+      }
     } else if (act.kind === 'erase') {
       eraseAt(toPage(e.clientX, e.clientY));
     } else if (act.kind === 'lasso') {
@@ -4474,8 +4951,17 @@
     const a = act;
     act = null;
     if (a.kind === 'draw') {
-      if (!(cancelled && a.pointerType === 'touch') && a.s.p.length) commitStroke(a.s);
-      else scheduleDraw();
+      if (!(cancelled && a.pointerType === 'touch') && a.s.p.length) {
+        inkFinish();
+        commitStroke(a.s);
+      } else {
+        inkAbort();
+        scheduleDraw();
+      }
+      if (diagOn) {
+        dgS.t1 = performance.now();
+        dgLast = dgS;
+      }
     } else if (a.kind === 'lasso') {
       if (!cancelled) selectLasso(a.pts);
       renderRail();
@@ -4543,6 +5029,7 @@
     const a = act;
     act = null;
     if (a.kind === 'erase' && a.changed) nb.strokes = a.before;
+    if (a.kind === 'draw') inkAbort();
     drag = null;
     baseDirty = true;
     scheduleDraw();
@@ -4579,6 +5066,9 @@
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     e.preventDefault();
     if (!nbReady) return;
+    usedSinceLoad = true;
+    stageRect = canvas.getBoundingClientRect();   // 寫字中沿用這次量到的位置
+    if (e.pointerType === 'pen') dgT.down++;
     if (e.pointerType === 'pen' && !ui.penSeen) {
       ui.penSeen = true;
       ui.penOnly = true;
@@ -4615,7 +5105,10 @@
     // 同一個 pointer 又按下，表示上一次的放開事件漏接了
     if (cp.has(e.pointerId)) canvasPointerEnd({ pointerId: e.pointerId, type: 'pointercancel' });
     // 用 Pencil 畫的時候，以及剛抬筆的一小段時間（寫字時手掌常常離開又放回去），手掌或手指的接觸一律忽略
-    if (e.pointerType === 'touch' && ((act && act.pointerType === 'pen') || performance.now() - lastPenUp < PALM_MS)) return;
+    if (e.pointerType === 'touch' && ((act && act.pointerType === 'pen') || performance.now() - lastPenUp < PALM_MS)) {
+      dgT.palm++;
+      return;
+    }
     try { canvas.setPointerCapture(e.pointerId); } catch { /* 略過 */ }
     cp.set(e.pointerId, { x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY, t: performance.now(), type: e.pointerType });
     if (e.pointerType === 'touch') {
@@ -4632,7 +5125,7 @@
     startAct(e);
   });
 
-  canvas.addEventListener('pointermove', (e) => {
+  function onCanvasMove(e) {
     const p = cp.get(e.pointerId);
     if (!p) {
       if (e.pointerType === 'mouse' && !badgeDown) {
@@ -4666,7 +5159,29 @@
       return;
     }
     if (act && act.pid === e.pointerId) moveAct(e);
+  }
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (!diagOn) {
+      onCanvasMove(e);
+      return;
+    }
+    const drawing = act && act.kind === 'draw' && act.pid === e.pointerId;
+    const t0 = performance.now();
+    onCanvasMove(e);
+    if (drawing) diagMove(e, t0, performance.now());
   });
+
+  // iPad 的「隨手寫」（Scribble）會把 Pencil 的筆畫當成可能的文字輸入攔走，pointer 事件就漏掉或延後；
+  // touch-action: none 擋不住，要在 touchmove 上 preventDefault（而且不能是 passive）才行。
+  // 只擋 touchmove：擋 touchstart、touchend 會連點一下的 click 一起擋掉
+  const stopTouchDefault = (e) => {
+    if (e.cancelable) {
+      e.preventDefault();
+      dgT.touchPd++;
+    }
+  };
+  for (const el of [canvas, wave]) el.addEventListener('touchmove', stopTouchDefault, { passive: false });
 
   function canvasPointerEnd(e) {
     if (badgeDown && badgeDown.pid === e.pointerId) {
@@ -4682,6 +5197,10 @@
     if (p.type === 'pen') lastPenUp = performance.now();
     if (p.palm) return;
     const cancelled = e.type === 'pointercancel' || e.type === 'lostpointercapture';
+    if (p.type === 'pen') {
+      if (cancelled) dgT.cancel++;
+      else dgT.up++;
+    }
     if (act && act.pid === e.pointerId) {
       endAct(cancelled);
       return;
@@ -5006,9 +5525,28 @@
           b.querySelector('.switch').classList.toggle('on', ui.penOnly);
         },
       },
+      {
+        label: '筆尖預測（墨水更貼近筆尖）',
+        sw: ui.predict,
+        keep: true,
+        run: (b) => {
+          ui.predict = !ui.predict;
+          saveUI();
+          b.querySelector('.switch').classList.toggle('on', ui.predict);
+        },
+      },
+      {
+        label: '效能診斷',
+        sw: diagOn,
+        keep: true,
+        run: (b) => {
+          setDiag(!diagOn);
+          b.querySelector('.switch').classList.toggle('on', diagOn);
+        },
+      },
       { label: '關閉畫筆（選取、移動）', run: () => setMode('select') },
     ];
-    openPop(anchor, items(), '開啟「只用 Pencil 畫圖」後，手指只用來捲動、縮放與點開時序圖。');
+    openPop(anchor, items(), `開啟「只用 Pencil 畫圖」後，手指只用來捲動、縮放與點開時序圖。版本 v${APP_VERSION}`);
   }
 
   function newNotebook() {
@@ -5278,7 +5816,26 @@
   // 本機開發時預設不註冊 service worker，避免看到舊快取；網址加 ?sw=1 可強制註冊
   if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
     const dev = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname) && !/[?&]sw=1\b/.test(location.search);
-    if (!dev) navigator.serviceWorker.register('sw.js').catch(() => {});
+    if (!dev) {
+      const hadController = !!navigator.serviceWorker.controller;
+      navigator.serviceWorker.register('sw.js').catch(() => {});
+      // 新版下載好、新的 service worker 接手：還沒動過筆記就直接重新載入換成新版，已經在用就只提示
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (!hadController) return;
+        let recent = false;
+        try {
+          recent = Date.now() - Number(sessionStorage.getItem('tp-reloaded') || 0) < 15000;
+        } catch { /* 略過 */ }
+        if (!usedSinceLoad && !isEditing() && !recent) {
+          try {
+            sessionStorage.setItem('tp-reloaded', String(Date.now()));
+          } catch { /* 略過 */ }
+          nbLoaded.then(() => location.reload());
+        } else {
+          flash('已下載新版，把 App 關掉再開一次就會更新。', 8000);
+        }
+      });
+    }
   }
 
   // 給除錯與測試用
@@ -5299,6 +5856,11 @@
     nbLoaded,
     saveNow: nbSaveNow,
     paintStroke,
+    setDiag,
+    diagText,
+    get live() { return live; },
+    get inkStale() { return inkStale; },
+    get inkBox() { return inkBox; },
     insertShape,
     diagramText,
     setMode,

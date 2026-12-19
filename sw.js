@@ -1,5 +1,5 @@
 /* TimingPad service worker：先用快取開啟（可離線），同時在背景抓新版，下次開啟就是新版 */
-const CACHE = 'timingpad-v10';
+const CACHE = 'timingpad-v11';
 const ASSETS = [
   './',
   './index.html',
@@ -12,7 +12,12 @@ const ASSETS = [
 ];
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(caches.open(CACHE).then((c) => c.addAll(ASSETS)).then(() => self.skipWaiting()));
+  event.waitUntil(
+    caches.open(CACHE)
+      // cache: 'reload' 跳過瀏覽器自己的 HTTP 快取，確定拿到伺服器上最新的檔案
+      .then((c) => c.addAll(ASSETS.map((u) => new Request(u, { cache: 'reload' }))))
+      .then(() => self.skipWaiting()),
+  );
 });
 
 self.addEventListener('activate', (event) => {
@@ -29,7 +34,8 @@ self.addEventListener('fetch', (event) => {
   event.respondWith((async () => {
     const cache = await caches.open(CACHE);
     const cached = await cache.match(req, { ignoreSearch: true });
-    const network = fetch(req)
+    // no-cache：每次都跟伺服器確認有沒有新版，不直接用瀏覽器 HTTP 快取裡的舊檔
+    const network = fetch(req.url, { cache: 'no-cache' })
       .then((res) => {
         if (res.ok) cache.put(req, res.clone());
         return res;

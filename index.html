@@ -62,6 +62,12 @@
 
   <div id="stage">
     <canvas id="sketchCanvas"></canvas>
+    <!-- 正在寫的那一筆畫在這一層，寫字中不用重畫整個畫面 -->
+    <div id="inkLayer" aria-hidden="true">
+      <canvas id="inkCanvas"></canvas>
+      <canvas id="tipCanvas"></canvas>
+    </div>
+    <pre id="diag" hidden></pre>
 
     <!-- 右側浮動筆盒 -->
     <div id="palette" role="toolbar" aria-label="筆盒">
