@@ -22,7 +22,7 @@
 'use strict';
 (() => {
   // ---------- 常數 ----------
-  const APP_VERSION = '0.15.0';
+  const APP_VERSION = '0.16.0';
   const NB_KEY = 'timingpad.notebook.v2';
   const UI_KEY = 'timingpad.ui.v2';
   const OLD_DOC_KEY = 'timingpad.doc.v1';
@@ -42,7 +42,10 @@
   // 筆盒的預設顏色（排法照無邊記：黃、黑、紅、藍、綠，最後一格是自選色）
   const SK_COLORS = ['#f5c400', '#1d2b3a', '#d93025', '#1f6feb', '#1a7f37'];
   const HEX = /^#[0-9a-f]{6}$/i;
-  const SK_SIZES = [1, 1.5, 3, 6, 10];      // 筆的五種粗細（照無邊記，再點一下筆可以選）
+  // 筆、單線筆的五種粗細（再點一下筆可以選）：每一級約 1.5 倍。
+  // 0.15 以前是 1、1.5、3、6、10，中間兩級差 2 倍，相鄰兩級寫出來粗細差太多
+  const SK_SIZES = [1, 1.5, 2.2, 3.3, 5];
+  const HL_SIZES = [6, 9, 13, 19, 28];      // 螢光筆的五種粗細
   const ERASE_SIZES = [3, 6, 10, 16, 26];   // 橡皮擦的五種半徑（螢幕像素）
   // 便利貼的顏色（照無邊記：黃、綠、藍、粉紅、紫、橘）
   const STICKY_COLORS = ['#fbe38e', '#bfe8b0', '#b9dcfb', '#fac4d6', '#d9c8f5', '#fcd1a4'];
@@ -581,6 +584,7 @@
     penOnly: false,
     penSeen: false,
     predict: true,         // 筆尖預測：墨水往前多畫一小段，補上畫面延遲
+    smooth: true,          // 手寫防抖：濾掉 Safari 整數座標造成的細小抖動
     grid: true,
     view: { x: 0, y: 0, k: 1 },
     // 首頁（所有白板）
@@ -605,6 +609,7 @@
       if (typeof o.penOnly === 'boolean') ui.penOnly = o.penOnly;
       if (typeof o.penSeen === 'boolean') ui.penSeen = o.penSeen;
       if (typeof o.predict === 'boolean') ui.predict = o.predict;
+      if (typeof o.smooth === 'boolean') ui.smooth = o.smooth;
       if (['draw', 'select', 'arrow'].includes(o.mode)) ui.mode = o.mode;
       else if (o.markup === false || o.skTool === 'select') ui.mode = 'select';   // 舊版的設定
       if (['end', 'both', 'none'].includes(o.arrowHd)) ui.arrowHd = o.arrowHd;
@@ -651,6 +656,7 @@
         penOnly: ui.penOnly,
         penSeen: ui.penSeen,
         predict: ui.predict,
+        smooth: ui.smooth,
         grid: ui.grid,
         view: ui.view,
         screen: ui.screen,
@@ -1935,7 +1941,7 @@
         t: s.t === 'hl' || s.t === 'mono' ? s.t : 'pen',
         c: /^#[0-9a-f]{6}$/i.test(s.c) ? s.c : INK,
         w: num(s.w, 0.5, 60, 3),
-        pr: s.pr ? 1 : 0,
+        pr: s.pr === 2 ? 2 : s.pr ? 1 : 0,
         p,
       });
     }
@@ -2954,7 +2960,10 @@
     c.setTransform(dpr * k, 0, 0, dpr * k, -x * dpr * k, -y * dpr * k);
   }
 
-  const widthAt = (s, i) => (s.pr ? s.w * (0.3 + 1.2 * s.p[i * 3 + 2]) : s.w);
+  // 壓力換算成幾倍粗。pr 1：0.15 以前寫的筆畫，0.3～1.5 倍，力道稍微一變粗細就差很多；
+  // pr 2：0.16 起寫的筆畫，0.65～1.35 倍，而且壓力在寫的時候先平滑過
+  const prFactor = (s, v) => (s.pr === 2 ? 0.65 + 0.7 * v : 0.3 + 1.2 * v);
+  const widthAt = (s, i) => (s.pr ? s.w * prFactor(s, s.p[i * 3 + 2]) : s.w);
 
   function strokeBounds(s) {
     let b = boundsCache.get(s);
@@ -3131,7 +3140,7 @@
       distToSeg(cx, cy, ax, ay, bx, by), distToSeg(dx, dy, ax, ay, bx, by));
   }
 
-  const halfWidth = (s, pr) => (s.pr ? s.w * (0.3 + 1.2 * pr) : s.w) / 2;
+  const halfWidth = (s, pr) => (s.pr ? s.w * prFactor(s, pr) : s.w) / 2;
 
   // 橡皮擦從 a 掃到 b（半徑 r）有沒有碰到這條筆畫
   function strokeTouched(s, a, b, r) {
@@ -3808,12 +3817,12 @@
   let diagOn = false;
   let diagTimer = 0;
   // 目前這一筆（或上一筆）的數字
-  let dgS = { t0: 0, t1: 0, moves: 0, pts: 0, delaySum: 0, delayMax: 0, delayN: 0, hSum: 0, hMax: 0, frames: 0, fMax: 0, fLong: 0, predSrc: '', type: '' };
+  let dgS = { t0: 0, t1: 0, moves: 0, pts: 0, delaySum: 0, delayMax: 0, delayN: 0, hSum: 0, hMax: 0, frames: 0, fMax: 0, fLong: 0, predSrc: '', type: '', cN: 0, cFrac: 0, prN: 0, prSum: 0, prMax: 0 };
   const dgT = { down: 0, up: 0, cancel: 0, palm: 0, touchPd: 0, draws: 0, dSum: 0, dMax: 0, fN: 0, fSum: 0, fMax: 0, fLast: 0, predSys: 0, predOwn: 0, predNone: 0, sysN: 0 };
   let dgLast = null;
 
   function diagStrokeStart(type) {
-    dgS = { t0: performance.now(), t1: 0, moves: 0, pts: 0, delaySum: 0, delayMax: 0, delayN: 0, hSum: 0, hMax: 0, frames: 0, fMax: 0, fLong: 0, predSrc: '', type };
+    dgS = { t0: performance.now(), t1: 0, moves: 0, pts: 0, delaySum: 0, delayMax: 0, delayN: 0, hSum: 0, hMax: 0, frames: 0, fMax: 0, fLong: 0, predSrc: '', type, cN: 0, cFrac: 0, prN: 0, prSum: 0, prMax: 0 };
   }
 
   function diagMove(e, t0, t1) {
@@ -3873,6 +3882,8 @@
         `每次處理 平均 ${f1(s.moves ? s.hSum / s.moves : 0)} 最大 ${f1(s.hMax)} ms`,
         `畫面 最慢一格 ${Math.round(s.fMax)} ms，超過 25 ms 的有 ${s.fLong} 格`,
         `預測來源 ${s.predSrc || '沒用到'}`,
+        `座標 ${s.cN ? (s.cFrac ? `有小數（${Math.round((s.cFrac * 100) / s.cN)}%）` : '全是整數') : '沒有'}  防抖 ${ui.smooth ? '開' : '關'}`,
+        s.prN ? `壓力 平均 ${(s.prSum / s.prN).toFixed(2)} 最大 ${s.prMax.toFixed(2)}` : '壓力 沒有（不是 Pencil）',
       );
     }
     lines.push(
@@ -5812,8 +5823,64 @@
   // 手指要不要直接拿來捲動：開了「只用 Pencil」而且不是選取工具
   const fingersPan = () => ui.penOnly && tool() !== 'select';
 
+  // 手寫防抖：Safari 給的 Pencil 座標是整數（一格 1 個 CSS 像素），慢慢寫的時候線會一格一格地抖。
+  // 用 One Euro filter（Casiez 2012）：慢的時候濾得多（抖動最明顯），快的時候截止頻率跟著拉高，幾乎不延遲
+  const SMOOTH_MIN_HZ = 5;
+  const SMOOTH_BETA = 0.05;   // 速度每多 1 像素／秒，截止頻率加幾 Hz
+  const SMOOTH_D_HZ = 1.5;    // 估速度用的截止頻率
+  function makeSmoother() {
+    let x = 0;
+    let y = 0;
+    let vx = 0;
+    let vy = 0;
+    let t = -1;
+    const alpha = (hz, dt) => {
+      const r = 2 * Math.PI * hz * dt;
+      return r / (1 + r);
+    };
+    return (cx, cy, ts) => {
+      if (t < 0) {
+        x = cx;
+        y = cy;
+        t = ts || 0;
+        return [x, y];
+      }
+      // 合併事件的時間有時候一樣：當成 Pencil 的 240 Hz
+      let dt = (ts - t) / 1000;
+      if (!(dt > 0)) dt = 1 / 240;
+      dt = Math.min(dt, 0.05);
+      if (ts > t) t = ts;
+      const ad = alpha(SMOOTH_D_HZ, dt);
+      vx += ad * ((cx - x) / dt - vx);
+      vy += ad * ((cy - y) / dt - vy);
+      const a = alpha(SMOOTH_MIN_HZ + SMOOTH_BETA * Math.hypot(vx, vy), dt);
+      x += a * (cx - x);
+      y += a * (cy - y);
+      return [x, y];
+    };
+  }
+
   function addPoint(ev, type) {
-    const q = toPage(ev.clientX, ev.clientY);
+    let cx = ev.clientX;
+    let cy = ev.clientY;
+    act.raw = { x: cx, y: cy };
+    if (diagOn) {
+      dgS.cN++;
+      if (cx % 1 || cy % 1) dgS.cFrac++;
+    }
+    if (act.f) [cx, cy] = act.f(cx, cy, ev.timeStamp);
+    let pr = type === 'pen' && ev.pressure > 0 ? ev.pressure : 0.5;
+    if (diagOn && type === 'pen') {
+      dgS.prN++;
+      dgS.prSum += pr;
+      dgS.prMax = Math.max(dgS.prMax, pr);
+    }
+    // 壓力也平滑：Pencil 的壓力一個取樣一個取樣地跳，直接拿來算粗細，筆畫邊緣會一鼓一鼓的
+    if (act.s.pr === 2) {
+      act.prS = act.prS == null ? pr : act.prS + (pr - act.prS) * 0.3;
+      pr = act.prS;
+    }
+    const q = toPage(cx, cy);
     const p = act.s.p;
     const n = p.length;
     if (n >= 3) {
@@ -5821,8 +5888,20 @@
       const dy = q.y - p[n - 2];
       if (dx * dx + dy * dy < (0.7 / V().k) ** 2) return;
     }
-    const pr = type === 'pen' && ev.pressure > 0 ? ev.pressure : 0.5;
     p.push(r1(q.x), r1(q.y), Math.round(pr * 100) / 100);
+  }
+
+  // 抬筆：防抖會讓線稍微落後筆尖（快的時候約 2～3 像素），補上最後真正的位置
+  function addTail(a) {
+    if (!a.f || !a.raw) return;
+    const p = a.s.p;
+    const n = p.length;
+    if (!n) return;
+    const q = toPage(a.raw.x, a.raw.y);
+    const dx = q.x - p[n - 3];
+    const dy = q.y - p[n - 2];
+    if (dx * dx + dy * dy < (0.7 / V().k) ** 2) return;
+    p.push(r1(q.x), r1(q.y), p[n - 1]);
   }
 
   const eraseR = () => ERASE_SIZES[ui.eraser.s] / V().k;
@@ -5931,12 +6010,14 @@
     }
     const hl = t === 'hl';
     const ts = ui[t];
-    const bw = SK_SIZES[ts.s];
     act = {
       ...common,
       kind: 'draw',
       // 只有「筆」會隨 Pencil 的力道變粗細；單線筆和螢光筆粗細固定
-      s: { t, c: ts.c, w: hl ? bw * 4 : bw, pr: t === 'pen' && e.pointerType === 'pen' ? 1 : 0, p: [] },
+      s: { t, c: ts.c, w: hl ? HL_SIZES[ts.s] : SK_SIZES[ts.s], pr: t === 'pen' && e.pointerType === 'pen' ? 2 : 0, p: [] },
+      // 防抖只給 Pencil 和手指；滑鼠的座標本來就穩
+      f: ui.smooth && e.pointerType !== 'mouse' ? makeSmoother() : null,
+      prS: null,
     };
     act.hist = [{ x: e.clientX, y: e.clientY, t: e.timeStamp }];
     addPoint(e, e.pointerType);
@@ -6039,6 +6120,7 @@
     act = null;
     if (a.kind === 'draw') {
       if (!(cancelled && a.pointerType === 'touch') && a.s.p.length) {
+        if (!cancelled) addTail(a);
         inkFinish();
         commitStroke(a.s);
       } else {
@@ -6450,7 +6532,7 @@
         b.type = 'button';
         b.classList.toggle('on', cur.s === i);
         b.setAttribute('aria-label', `大小 ${i + 1}`);
-        const d = t === 'eraser' ? 10 + i * 6 : t === 'hl' ? 6 + i * 4 : 3 + i * 3;
+        const d = t === 'eraser' ? 10 + i * 6 : t === 'hl' ? Math.round(HL_SIZES[i] * 0.75) : Math.round(2 + SK_SIZES[i] * 2.6);
         // 深色的筆在深色選單上看不見：沒選中的改用淺灰，選中的（白底）才用筆的顏色
         const dark = t !== 'eraser' && luminance(cur.c) < 0.35;
         b.innerHTML = t === 'eraser'
@@ -6610,6 +6692,16 @@
           ui.penOnly = !ui.penOnly;
           saveUI();
           b.querySelector('.switch').classList.toggle('on', ui.penOnly);
+        },
+      },
+      {
+        label: '手寫防抖（濾掉筆跡的細小抖動）',
+        sw: ui.smooth,
+        keep: true,
+        run: (b) => {
+          ui.smooth = !ui.smooth;
+          saveUI();
+          b.querySelector('.switch').classList.toggle('on', ui.smooth);
         },
       },
       {
