@@ -22,7 +22,7 @@
 'use strict';
 (() => {
   // ---------- 常數 ----------
-  const APP_VERSION = '0.16.0';
+  const APP_VERSION = '0.17.0';
   const NB_KEY = 'timingpad.notebook.v2';
   const UI_KEY = 'timingpad.ui.v2';
   const OLD_DOC_KEY = 'timingpad.doc.v1';
@@ -585,6 +585,8 @@
     penSeen: false,
     predict: true,         // 筆尖預測：墨水往前多畫一小段，補上畫面延遲
     smooth: true,          // 手寫防抖：濾掉 Safari 整數座標造成的細小抖動
+    shapeSnap: true,       // 畫完停住校正形狀（照 iPad 備忘錄、無邊記）
+    snapHint: 0,           // 校正時的說明顯示過幾次（顯示三次就不再顯示）
     grid: true,
     view: { x: 0, y: 0, k: 1 },
     // 首頁（所有白板）
@@ -610,6 +612,8 @@
       if (typeof o.penSeen === 'boolean') ui.penSeen = o.penSeen;
       if (typeof o.predict === 'boolean') ui.predict = o.predict;
       if (typeof o.smooth === 'boolean') ui.smooth = o.smooth;
+      if (typeof o.shapeSnap === 'boolean') ui.shapeSnap = o.shapeSnap;
+      if (Number.isFinite(o.snapHint)) ui.snapHint = o.snapHint;
       if (['draw', 'select', 'arrow'].includes(o.mode)) ui.mode = o.mode;
       else if (o.markup === false || o.skTool === 'select') ui.mode = 'select';   // 舊版的設定
       if (['end', 'both', 'none'].includes(o.arrowHd)) ui.arrowHd = o.arrowHd;
@@ -657,6 +661,8 @@
         penSeen: ui.penSeen,
         predict: ui.predict,
         smooth: ui.smooth,
+        shapeSnap: ui.shapeSnap,
+        snapHint: ui.snapHint,
         grid: ui.grid,
         view: ui.view,
         screen: ui.screen,
@@ -2869,9 +2875,11 @@
   }
 
   // 新的一筆：手寫在最上層，直接疊到現有的底圖上就跟整頁重畫的結果一樣，不必重畫整頁
-  function commitStroke(s) {
+  // rough：校正成標準形狀之前手畫的那一筆，多記一步復原紀錄，復原一次就回到手畫的樣子
+  function commitStroke(s, rough) {
     if (!nbReady) return;
     pushNbHistory({ strokes: nb.strokes, items: nb.items, title: nb.title });
+    if (rough) pushNbHistory({ strokes: nb.strokes.concat([rough]), items: nb.items, title: nb.title });
     nb.strokes = nb.strokes.concat([s]);
     if (!baseDirty && baseView) {
       const c = base.getContext('2d');
@@ -5823,6 +5831,795 @@
   // 手指要不要直接拿來捲動：開了「只用 Pencil」而且不是選取工具
   const fingersPan = () => ui.penOnly && tool() !== 'select';
 
+  // =====================================================================
+  //  形狀校正：畫完筆停住約半秒，手畫的形狀換成工整的版本（照 iPad 備忘錄、無邊記）。
+  //   認得：直線、弧線、折線、三角形、長方形、正方形、菱形、四邊形、正多邊形、多邊形、星形、圓、橢圓。
+  //   認不出來就不動。門檻都跟整個形狀的大小（外框對角線 D）比，放大縮小都一樣
+  // =====================================================================
+  const DEG = Math.PI / 180;
+  const SHAPE_NAME = {
+    line: '直線', arc: '弧線', polyline: '折線', triangle: '三角形', rect: '長方形', square: '正方形',
+    diamond: '菱形', quad: '四邊形', polygon: '多邊形', star: '星形', circle: '圓形', ellipse: '橢圓',
+  };
+
+  const shpMean = (a) => a.reduce((s, v) => s + v, 0) / a.length;
+  const shpStd = (a) => {
+    const m = shpMean(a);
+    return Math.sqrt(a.reduce((s, v) => s + (v - m) ** 2, 0) / a.length);
+  };
+  const shpWrap = (d) => {
+    while (d > Math.PI) d -= 2 * Math.PI;
+    while (d <= -Math.PI) d += 2 * Math.PI;
+    return d;
+  };
+  const shpPolar = (x, y, r, a) => ({ x: x + r * Math.cos(a), y: y + r * Math.sin(a) });
+
+  // 點到線段的距離
+  function shpDist(p, a, b) {
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const l2 = dx * dx + dy * dy;
+    let t = l2 ? ((p.x - a.x) * dx + (p.y - a.y) * dy) / l2 : 0;
+    t = Math.max(0, Math.min(1, t));
+    return Math.hypot(p.x - a.x - dx * t, p.y - a.y - dy * t);
+  }
+
+  // 沿著路徑等距取 n 個點；closed：最後一點接回第一點也算一段
+  function shpResample(P, n, closed) {
+    const pts = closed ? P.concat([P[0]]) : P;
+    const cum = [0];
+    let L = 0;
+    for (let i = 1; i < pts.length; i++) {
+      L += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+      cum.push(L);
+    }
+    const out = [];
+    const m = closed ? n : n - 1;
+    let j = 1;
+    for (let i = 0; i < n; i++) {
+      const d = (L * i) / m;
+      while (j < pts.length - 1 && cum[j] < d) j++;
+      const seg = cum[j] - cum[j - 1] || 1;
+      const t = Math.max(0, Math.min(1, (d - cum[j - 1]) / seg));
+      out.push({ x: pts[j - 1].x + (pts[j].x - pts[j - 1].x) * t, y: pts[j - 1].y + (pts[j].y - pts[j - 1].y) * t });
+    }
+    return { pts: out, L };
+  }
+
+  // 最小平方配一條直線：通過重心、方向是主軸
+  function shpLineFit(Q) {
+    let cx = 0;
+    let cy = 0;
+    for (const q of Q) {
+      cx += q.x;
+      cy += q.y;
+    }
+    cx /= Q.length;
+    cy /= Q.length;
+    let sxx = 0;
+    let syy = 0;
+    let sxy = 0;
+    for (const q of Q) {
+      const dx = q.x - cx;
+      const dy = q.y - cy;
+      sxx += dx * dx;
+      syy += dy * dy;
+      sxy += dx * dy;
+    }
+    const th = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+    return { cx, cy, dx: Math.cos(th), dy: Math.sin(th) };
+  }
+
+  // 兩條直線的交點；夾角小於 10 度當成平行
+  function shpCross(a, b) {
+    const den = a.dx * b.dy - a.dy * b.dx;
+    if (Math.abs(den) < Math.sin(10 * DEG)) return null;
+    const t = ((b.cx - a.cx) * b.dy - (b.cy - a.cy) * b.dx) / den;
+    return { x: a.cx + a.dx * t, y: a.cy + a.dy * t };
+  }
+
+  // Ramer–Douglas–Peucker：找出離弦最遠、超過 eps 的點當頂點。索引可以超過長度（封閉時繞回來）
+  function shpRdp(Q, i0, i1, eps, out) {
+    const n = Q.length;
+    const A = Q[i0 % n];
+    const B = Q[i1 % n];
+    let best = -1;
+    let bi = -1;
+    for (let i = i0 + 1; i < i1; i++) {
+      const d = shpDist(Q[i % n], A, B);
+      if (d > best) {
+        best = d;
+        bi = i;
+      }
+    }
+    if (best > eps) {
+      shpRdp(Q, i0, bi, eps, out);
+      out.push(bi);
+      shpRdp(Q, bi, i1, eps, out);
+    }
+  }
+
+  // 在 b 點轉了幾度（帶正負）
+  function shpTurn(a, b, c) {
+    return shpWrap(Math.atan2(c.y - b.y, c.x - b.x) - Math.atan2(b.y - a.y, b.x - a.x)) / DEG;
+  }
+
+  // 頂點整理：轉不到 25 度的拿掉；沿路徑靠得太近（手畫的圓角被拆成兩個角）的拿掉轉得少的那個
+  function shpClean(Q, idx, closed, minGap, minDist) {
+    const n = Q.length;
+    const V = idx.slice();
+    for (let guard = 0; guard < 60; guard++) {
+      const m = V.length;
+      if (m <= (closed ? 3 : 2)) break;
+      let worst = -1;
+      let ws = Infinity;
+      for (let j = closed ? 0 : 1; j < (closed ? m : m - 1); j++) {
+        const t = Math.abs(shpTurn(Q[V[(j - 1 + m) % m]], Q[V[j]], Q[V[(j + 1) % m]]));
+        const gp = (V[j] - V[(j - 1 + m) % m] + n) % n;
+        const gn = (V[(j + 1) % m] - V[j] + n) % n;
+        const dp = Math.hypot(Q[V[j]].x - Q[V[(j - 1 + m) % m]].x, Q[V[j]].y - Q[V[(j - 1 + m) % m]].y);
+        const dn = Math.hypot(Q[V[j]].x - Q[V[(j + 1) % m]].x, Q[V[j]].y - Q[V[(j + 1) % m]].y);
+        const near = (closed || j > 1 ? Math.min(gp, dp < minDist ? 0 : Infinity) : Infinity) < minGap ||
+          (closed || j < m - 2 ? Math.min(gn, dn < minDist ? 0 : Infinity) : Infinity) < minGap;
+        const sc = near ? t - 1000 : t;
+        if (sc < ws) {
+          ws = sc;
+          worst = j;
+        }
+      }
+      if (worst < 0 || ws >= 25) break;
+      V.splice(worst, 1);
+    }
+    return V;
+  }
+
+  // 角要夠尖：手畫的角在很短一段路裡就轉完；圓、S 形是慢慢轉的，RDP 切出來的頂點不算角。
+  // 在頂點前後各 w 點量轉角，跟相鄰頂點連線的轉角比，不到 55% 就拿掉這個頂點
+  function shpSharp(Q, V, closed, w, need = 0.55) {
+    const n = Q.length;
+    const at = (i) => Q[closed ? ((i % n) + n) % n : Math.max(0, Math.min(n - 1, i))];
+    const local = (v) => {
+      let best = 0;
+      for (let i = v - 2; i <= v + 2; i++) {
+        if (!closed && (i - w < 0 || i + w > n - 1)) continue;
+        best = Math.max(best, Math.abs(shpTurn(at(i - w), at(i), at(i + w))));
+      }
+      return best;
+    };
+    const out = V.slice();
+    for (let guard = 0; guard < 40; guard++) {
+      const m = out.length;
+      if (m <= (closed ? 3 : 2)) break;
+      let worst = -1;
+      let wr = need;
+      for (let j = closed ? 0 : 1; j < (closed ? m : m - 1); j++) {
+        const T = Math.abs(shpTurn(Q[out[(j - 1 + m) % m]], Q[out[j]], Q[out[(j + 1) % m]]));
+        const r = local(out[j]) / Math.max(T, 1);
+        if (r < wr) {
+          wr = r;
+          worst = j;
+        }
+      }
+      if (worst < 0) break;
+      out.splice(worst, 1);
+    }
+    return out;
+  }
+
+  // 每條邊取中間 60% 的點配直線，角落改用相鄰兩條直線的交點：手畫的圓角也會變成尖角
+  function shpCorners(Q, V, closed, D) {
+    const n = Q.length;
+    const m = V.length;
+    const edges = closed ? m : m - 1;
+    const fits = [];
+    for (let j = 0; j < edges; j++) {
+      const a = V[j];
+      let b = V[(j + 1) % m];
+      if (b <= a) b += n;
+      const cut = Math.floor((b - a) * 0.2);
+      const pts = [];
+      for (let i = a + cut; i <= b - cut; i++) pts.push(Q[i % n]);
+      fits.push(pts.length >= 2 ? shpLineFit(pts) : null);
+    }
+    const out = [];
+    for (let j = 0; j < m; j++) {
+      const raw = Q[V[j]];
+      let p = null;
+      if (closed || (j > 0 && j < m - 1)) {
+        const f1 = fits[(j - 1 + edges) % edges];
+        const f2 = fits[j % edges];
+        if (f1 && f2) p = shpCross(f1, f2);
+        if (p && Math.hypot(p.x - raw.x, p.y - raw.y) > 0.12 * D) p = null;
+      } else {
+        // 折線的兩端：投影到第一條、最後一條直線上
+        const f = fits[j === 0 ? 0 : edges - 1];
+        if (f) {
+          const t = (raw.x - f.cx) * f.dx + (raw.y - f.cy) * f.dy;
+          p = { x: f.cx + f.dx * t, y: f.cy + f.dy * t };
+        }
+      }
+      out.push(p || { x: raw.x, y: raw.y });
+    }
+    return out;
+  }
+
+  // 每條邊要夠直：屬於這條邊的點離邊最遠不超過邊長的 10%（加一點手抖的餘裕）
+  function shpStraight(Q, V, C, closed, slack) {
+    const n = Q.length;
+    const m = V.length;
+    for (let j = 0; j < (closed ? m : m - 1); j++) {
+      const a = C[j];
+      const b = C[(j + 1) % m];
+      const len = Math.hypot(b.x - a.x, b.y - a.y);
+      let i1 = V[(j + 1) % m];
+      if (i1 <= V[j]) i1 += n;
+      const cut = Math.floor((i1 - V[j]) * 0.1);
+      for (let i = V[j] + cut; i <= i1 - cut; i++) if (shpDist(Q[i % n], a, b) > 0.1 * len + slack) return false;
+    }
+    return true;
+  }
+
+  // 所有點到多邊形（折線）的距離，取均方根
+  function shpPolyErr(Q, C, closed) {
+    const m = C.length;
+    const edges = closed ? m : m - 1;
+    let s = 0;
+    for (const q of Q) {
+      let d = Infinity;
+      for (let j = 0; j < edges; j++) d = Math.min(d, shpDist(q, C[j], C[(j + 1) % m]));
+      s += d * d;
+    }
+    return Math.sqrt(s / Q.length);
+  }
+
+  // 接近水平、垂直（6 度以內）的邊擺正
+  function shpAlign(C, closed) {
+    const V = C.map((p) => ({ x: p.x, y: p.y }));
+    const m = V.length;
+    const tol = Math.tan(6 * DEG);
+    for (let j = 0; j < (closed ? m : m - 1); j++) {
+      const a = V[j];
+      const b = V[(j + 1) % m];
+      const dx = Math.abs(b.x - a.x);
+      const dy = Math.abs(b.y - a.y);
+      if (dy <= dx * tol) {
+        a.y = b.y = (a.y + b.y) / 2;
+      } else if (dx <= dy * tol) {
+        a.x = b.x = (a.x + b.x) / 2;
+      }
+    }
+    return V;
+  }
+
+  // 正多邊形、星形的轉向：差 8 度以內就讓一個尖角朝正上方，或讓上面那條邊水平
+  function shpUpright(a, stepDeg) {
+    const st = stepDeg * DEG;
+    for (const target of [-Math.PI / 2, -Math.PI / 2 + st / 2]) {
+      let d = (a - target) % st;
+      if (d < 0) d += st;
+      if (d > st / 2) d -= st;
+      if (Math.abs(d) < 8 * DEG) return a - d;
+    }
+    return a;
+  }
+
+  // 圓（Kåsa 最小平方法）：給弧線用
+  function shpCircle(Q) {
+    const n = Q.length;
+    let mx = 0;
+    let my = 0;
+    for (const q of Q) {
+      mx += q.x;
+      my += q.y;
+    }
+    mx /= n;
+    my /= n;
+    let suu = 0;
+    let svv = 0;
+    let suv = 0;
+    let r1 = 0;
+    let r2 = 0;
+    for (const q of Q) {
+      const u = q.x - mx;
+      const v = q.y - my;
+      suu += u * u;
+      svv += v * v;
+      suv += u * v;
+      r1 += u * u * u + u * v * v;
+      r2 += v * v * v + v * u * u;
+    }
+    const det = suu * svv - suv * suv;
+    if (Math.abs(det) < 1e-9) return null;
+    r1 *= 0.5;
+    r2 *= 0.5;
+    const uc = (r1 * svv - r2 * suv) / det;
+    const vc = (suu * r2 - suv * r1) / det;
+    const r = Math.sqrt(uc * uc + vc * vc + (suu + svv) / n);
+    const x = mx + uc;
+    const y = my + vc;
+    let err = 0;
+    for (const q of Q) err += (Math.hypot(q.x - x, q.y - y) - r) ** 2;
+    return { x, y, r, err: Math.sqrt(err / n) };
+  }
+
+  // 橢圓：主軸方向用共變異數，大小用外框再縮到平均剛好落在橢圓上（外框會被手抖往外撐）
+  function shpEllipse(Q) {
+    const n = Q.length;
+    let cx = 0;
+    let cy = 0;
+    for (const q of Q) {
+      cx += q.x;
+      cy += q.y;
+    }
+    cx /= n;
+    cy /= n;
+    let sxx = 0;
+    let syy = 0;
+    let sxy = 0;
+    for (const q of Q) {
+      sxx += (q.x - cx) ** 2;
+      syy += (q.y - cy) ** 2;
+      sxy += (q.x - cx) * (q.y - cy);
+    }
+    const th = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+    const c = Math.cos(th);
+    const s = Math.sin(th);
+    let u0 = Infinity;
+    let u1 = -Infinity;
+    let v0 = Infinity;
+    let v1 = -Infinity;
+    const UV = Q.map((q) => {
+      const u = (q.x - cx) * c + (q.y - cy) * s;
+      const v = -(q.x - cx) * s + (q.y - cy) * c;
+      u0 = Math.min(u0, u);
+      u1 = Math.max(u1, u);
+      v0 = Math.min(v0, v);
+      v1 = Math.max(v1, v);
+      return [u, v];
+    });
+    const uc = (u0 + u1) / 2;
+    const vc = (v0 + v1) / 2;
+    let a = (u1 - u0) / 2;
+    let b = (v1 - v0) / 2;
+    if (a < 1e-6 || b < 1e-6) return null;
+    let f = 0;
+    for (const [u, v] of UV) f += Math.hypot((u - uc) / a, (v - vc) / b);
+    f /= n;
+    a *= f;
+    b *= f;
+    let err = 0;
+    for (const [u, v] of UV) {
+      const du = u - uc;
+      const dv = v - vc;
+      const rho = Math.hypot(du / a, dv / b) || 1;
+      err += ((Math.abs(rho - 1) * Math.hypot(du, dv)) / rho) ** 2;
+    }
+    return { x: cx + uc * c - vc * s, y: cy + uc * s + vc * c, a, b, th, err: Math.sqrt(err / n) };
+  }
+
+  function shpEllipsePts(e, step) {
+    let { a, b, th } = e;
+    let kind = 'ellipse';
+    if (Math.abs(a - b) < 0.12 * Math.max(a, b)) {
+      a = b = (a + b) / 2;
+      th = 0;
+      kind = 'circle';
+    } else {
+      // 軸差 10 度以內就擺正
+      let d = th % (Math.PI / 2);
+      if (d > Math.PI / 4) d -= Math.PI / 2;
+      if (d < -Math.PI / 4) d += Math.PI / 2;
+      if (Math.abs(d) < 10 * DEG) th -= d;
+    }
+    const per = Math.PI * (3 * (a + b) - Math.sqrt((3 * a + b) * (a + 3 * b)));
+    const n = Math.max(24, Math.ceil(per / step));
+    const c = Math.cos(th);
+    const s = Math.sin(th);
+    const pts = [];
+    for (let i = 0; i <= n; i++) {
+      const t = (i / n) * 2 * Math.PI;
+      const u = a * Math.cos(t);
+      const v = b * Math.sin(t);
+      pts.push({ x: e.x + u * c - v * s, y: e.y + u * s + v * c });
+    }
+    return { kind, closed: true, pts };
+  }
+
+  // 直線：接近水平、垂直（6 度內）或 45 度（4 度內）就擺正，起點不動、長度不變
+  function shpLine(A, B) {
+    const len = Math.hypot(B.x - A.x, B.y - A.y);
+    let a = Math.atan2(B.y - A.y, B.x - A.x);
+    const q = Math.round(a / (Math.PI / 4));
+    const d = Math.abs(a - (q * Math.PI) / 4);
+    if (d < (q % 2 ? 4 : 6) * DEG) a = (q * Math.PI) / 4;
+    return [{ x: A.x, y: A.y }, { x: A.x + len * Math.cos(a), y: A.y + len * Math.sin(a) }];
+  }
+
+  // 四個角：長方形（正方形）或菱形；都不像就回 null，交給一般多邊形
+  function shpQuad(C, T) {
+    const dia = shpDiamond(C);
+    if (dia) return dia;
+    if (T.every((t) => Math.abs(Math.abs(t) - 90) < 18)) {
+      // 方向：四條邊的角度乘 4 再平均，得到 mod 90 度的方向
+      let cs = 0;
+      let sn = 0;
+      for (let j = 0; j < 4; j++) {
+        const a = C[j];
+        const b = C[(j + 1) % 4];
+        const l = Math.hypot(b.x - a.x, b.y - a.y);
+        const t = Math.atan2(b.y - a.y, b.x - a.x);
+        cs += l * Math.cos(4 * t);
+        sn += l * Math.sin(4 * t);
+      }
+      let th = Math.atan2(sn, cs) / 4;
+      if (Math.abs(th) < 8 * DEG) th = 0;
+      const c = Math.cos(th);
+      const s = Math.sin(th);
+      const UV = C.map((p) => ({ u: p.x * c + p.y * s, v: -p.x * s + p.y * c }));
+      const us = UV.map((p) => p.u).sort((a, b) => a - b);
+      const vs = UV.map((p) => p.v).sort((a, b) => a - b);
+      let u0 = (us[0] + us[1]) / 2;
+      let u1 = (us[2] + us[3]) / 2;
+      let v0 = (vs[0] + vs[1]) / 2;
+      let v1 = (vs[2] + vs[3]) / 2;
+      let kind = 'rect';
+      const w = u1 - u0;
+      const h = v1 - v0;
+      if (Math.abs(w - h) < 0.08 * Math.max(w, h)) {
+        const e = (w + h) / 4;
+        const uc = (u0 + u1) / 2;
+        const vc = (v0 + v1) / 2;
+        u0 = uc - e;
+        u1 = uc + e;
+        v0 = vc - e;
+        v1 = vc + e;
+        kind = 'square';
+      }
+      // 照原本畫的順序：每個手畫的角換成最近的長方形角
+      const box = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+      const used = new Set();
+      const V = UV.map((p) => {
+        let bi = 0;
+        let bd = Infinity;
+        box.forEach((q, i) => {
+          const d = (q[0] - p.u) ** 2 + (q[1] - p.v) ** 2;
+          if (d < bd) {
+            bd = d;
+            bi = i;
+          }
+        });
+        used.add(bi);
+        return { x: box[bi][0] * c - box[bi][1] * s, y: box[bi][0] * s + box[bi][1] * c };
+      });
+      if (used.size === 4) return { kind, closed: true, V };
+    }
+    return null;
+  }
+
+  // 菱形：四個角大致在中心的正上、正下、正左、正右
+  function shpDiamond(C) {
+    const gx = shpMean(C.map((p) => p.x));
+    const gy = shpMean(C.map((p) => p.y));
+    const side = C.map((p) => {
+      const a = Math.atan2(p.y - gy, p.x - gx);
+      const q = Math.round(a / (Math.PI / 2));
+      return { q: ((q % 4) + 4) % 4, off: Math.abs(a - (q * Math.PI) / 2) };
+    });
+    if (new Set(side.map((s) => s.q)).size === 4 && side.every((s) => s.off < 14 * DEG)) {
+      const at = (q) => C[side.findIndex((s) => s.q === q)];
+      const R = at(0);
+      const B = at(1);
+      const Lf = at(2);
+      const T = at(3);
+      const cx = (Lf.x + R.x) / 2;
+      const cy = (T.y + B.y) / 2;
+      let hw = (R.x - Lf.x) / 2;
+      let hh = (B.y - T.y) / 2;
+      if (Math.abs(hw - hh) < 0.08 * Math.max(hw, hh)) hw = hh = (hw + hh) / 2;
+      const pos = [{ x: cx + hw, y: cy }, { x: cx, y: cy + hh }, { x: cx - hw, y: cy }, { x: cx, y: cy - hh }];
+      return { kind: 'diamond', closed: true, V: side.map((s) => pos[s.q]) };
+    }
+    return null;
+  }
+
+  function shpTriangle(C) {
+    const V = shpAlign(C, true);
+    // 底邊擺正後，頂點接近底邊中點的正上（下）方就對正：等腰三角形
+    for (let j = 0; j < 3; j++) {
+      const a = V[j];
+      const b = V[(j + 1) % 3];
+      const c = V[(j + 2) % 3];
+      if (a.y === b.y && Math.abs(c.x - (a.x + b.x) / 2) < 0.06 * Math.abs(b.x - a.x)) c.x = (a.x + b.x) / 2;
+      if (a.x === b.x && Math.abs(c.y - (a.y + b.y) / 2) < 0.06 * Math.abs(b.y - a.y)) c.y = (a.y + b.y) / 2;
+    }
+    return V;
+  }
+
+  // 封閉的多邊形：依角數、繞的圈數決定是哪一種
+  function shpPolygon(C) {
+    const m = C.length;
+    const T = C.map((c, j) => shpTurn(C[(j - 1 + m) % m], c, C[(j + 1) % m]));
+    const wind = Math.round(T.reduce((s, t) => s + t, 0) / 360);
+    const gx = shpMean(C.map((p) => p.x));
+    const gy = shpMean(C.map((p) => p.y));
+    const rad = C.map((p) => Math.hypot(p.x - gx, p.y - gy));
+    const ang = C.map((p) => Math.atan2(p.y - gy, p.x - gx));
+    // 一筆畫的五角星：五個尖角、繞兩圈
+    if (m === 5 && Math.abs(wind) === 2) {
+      const R = shpMean(rad);
+      if (shpStd(rad) > 0.2 * R) return null;
+      const phi = shpUpright(ang[0], 72);
+      const s = shpWrap(ang[1] - ang[0]) > 0 ? 1 : -1;
+      const V = [];
+      for (let j = 0; j < 5; j++) V.push(shpPolar(gx, gy, R, phi + s * j * 144 * DEG));
+      return { kind: 'star', closed: true, V };
+    }
+    if (Math.abs(wind) !== 1) return null;
+    // 星形外框：尖角和凹角交替
+    if (m >= 8 && m % 2 === 0) {
+      const ev = rad.filter((_, j) => j % 2 === 0);
+      const od = rad.filter((_, j) => j % 2 === 1);
+      const off = shpMean(ev) > shpMean(od) ? 0 : 1;
+      const outer = off ? od : ev;
+      const inner = off ? ev : od;
+      if (Math.max(...inner) < 0.85 * Math.min(...outer)) {
+        const np = m / 2;
+        const R = shpMean(outer);
+        const r = shpMean(inner);
+        const step = 360 / np;
+        const phi = shpUpright(ang[off], step);
+        const s = shpWrap(ang[(off + 2) % m] - ang[off]) > 0 ? 1 : -1;
+        const V = [];
+        for (let j = 0; j < np; j++) {
+          V.push(shpPolar(gx, gy, R, phi + s * j * step * DEG));
+          V.push(shpPolar(gx, gy, r, phi + s * (j + 0.5) * step * DEG));
+        }
+        return { kind: 'star', closed: true, V };
+      }
+    }
+    if (m > 8) return null;
+    if (m === 3) return { kind: 'triangle', closed: true, V: shpTriangle(C) };
+    if (m === 4) {
+      const q = shpQuad(C, T);
+      if (q) return q;
+    }
+    // 正多邊形：每個角到中心一樣遠、角度平均分開
+    if (m >= 5) {
+      const R = shpMean(rad);
+      const step = 360 / m;
+      const s = shpWrap(ang[1] - ang[0]) > 0 ? 1 : -1;
+      let regular = shpStd(rad) < 0.1 * R;
+      for (let j = 0; j < m && regular; j++) {
+        if (Math.abs((shpWrap(ang[(j + 1) % m] - ang[j]) * s) / DEG - step) > 12) regular = false;
+      }
+      if (regular) {
+        const phi = shpUpright(ang[0], step);
+        const V = [];
+        for (let j = 0; j < m; j++) V.push(shpPolar(gx, gy, R, phi + s * j * step * DEG));
+        return { kind: 'polygon', closed: true, V };
+      }
+    }
+    return { kind: m === 4 ? 'quad' : 'polygon', closed: true, V: shpAlign(C, true) };
+  }
+
+  function shpClosed(P, D, step, k) {
+    const { pts: Q, L } = shpResample(P, 128, true);
+    const n = Q.length;
+    const gx = shpMean(Q.map((p) => p.x));
+    const gy = shpMean(Q.map((p) => p.y));
+    let i0 = 0;
+    let bd = -1;
+    Q.forEach((q, i) => {
+      const d = Math.hypot(q.x - gx, q.y - gy);
+      if (d > bd) {
+        bd = d;
+        i0 = i;
+      }
+    });
+    let i1 = 0;
+    bd = -1;
+    Q.forEach((q, i) => {
+      const d = Math.hypot(q.x - Q[i0].x, q.y - Q[i0].y);
+      if (d > bd) {
+        bd = d;
+        i1 = i;
+      }
+    });
+    if (i1 < i0) i1 += n;
+    const idx = [i0];
+    shpRdp(Q, i0, i1, 0.035 * D, idx);
+    idx.push(i1);
+    shpRdp(Q, i1, i0 + n, 0.035 * D, idx);
+    // 量角夠不夠尖：前後各看路徑的 3%，而且至少 8 個畫面像素（小的形狀、被防抖磨圓的角才量得完整）
+    const w = Math.max(4, Math.round(8 / ((L * k) / n)));
+    const V = shpSharp(Q, shpClean(Q, idx.map((i) => i % n), true, Math.round(n * 0.03), 0.12 * D), true, w);
+    let poly = null;
+    if (V.length >= 3 && V.length <= 16) {
+      const C = shpCorners(Q, V, true, D);
+      if (shpStraight(Q, V, C, true, 2 / k)) poly = { C, err: shpPolyErr(Q, C, true) };
+    }
+    const ell = shpEllipse(Q);
+    const polyOk = poly && poly.err < 0.022 * D;
+    const ellOk = ell && ell.err < 0.03 * D;
+    if (polyOk && (!ellOk || poly.err < ell.err * 0.6)) {
+      const r = shpPolygon(poly.C);
+      if (r) return r;
+    }
+    if (ellOk) return shpEllipsePts(ell, step);
+    return null;
+  }
+
+  function shpOpen(P, D, step, k) {
+    const { pts: Q, L } = shpResample(P, 64, false);
+    const n = Q.length;
+    const A = Q[0];
+    const B = Q[n - 1];
+    const c = Math.hypot(B.x - A.x, B.y - A.y);
+    let dmax = 0;
+    for (const q of Q) dmax = Math.max(dmax, shpDist(q, A, B));
+    if (c > 0.9 * L && dmax < 0.05 * c) return { kind: 'line', closed: false, V: shpLine(A, B) };
+    // 弧線：配一個圓，誤差小、沿著圓一路往同一個方向轉
+    let arc = null;
+    const cf = shpCircle(Q);
+    if (cf && cf.r < 3 * D) {
+      let sw = 0;
+      let swa = 0;
+      for (let i = 1; i < n; i++) {
+        const d = shpWrap(Math.atan2(Q[i].y - cf.y, Q[i].x - cf.x) - Math.atan2(Q[i - 1].y - cf.y, Q[i - 1].x - cf.x));
+        sw += d;
+        swa += Math.abs(d);
+      }
+      const deg = Math.abs(sw) / DEG;
+      if (deg > 25 && deg < 345 && swa < Math.abs(sw) * 1.15 && cf.err < 0.035 * cf.r && cf.err < 0.02 * D) {
+        arc = { ...cf, a0: Math.atan2(A.y - cf.y, A.x - cf.x), sw };
+      }
+    }
+    // 折線：二到四段直線
+    let poly = null;
+    const idx = [0];
+    shpRdp(Q, 0, n - 1, 0.04 * D, idx);
+    idx.push(n - 1);
+    const V = shpSharp(Q, shpClean(Q, idx, false, 4, 0.1 * D), false, Math.max(3, Math.round(8 / ((L * k) / n))), 0.7);
+    if (V.length >= 3 && V.length <= 5) {
+      const C = shpCorners(Q, V, false, D);
+      const err = shpPolyErr(Q, C, false);
+      let ok = err < 0.02 * D && shpStraight(Q, V, C, false, 2 / k);
+      for (let j = 1; j < C.length; j++) if (Math.hypot(C[j].x - C[j - 1].x, C[j].y - C[j - 1].y) < 0.08 * L) ok = false;
+      if (ok) poly = { C, err };
+    }
+    if (arc && (!poly || arc.err <= poly.err)) {
+      const cnt = Math.max(8, Math.ceil((Math.abs(arc.sw) * arc.r) / step));
+      const pts = [];
+      for (let i = 0; i <= cnt; i++) pts.push(shpPolar(arc.x, arc.y, arc.r, arc.a0 + (arc.sw * i) / cnt));
+      return { kind: 'arc', closed: false, pts };
+    }
+    if (poly) return { kind: 'polyline', closed: false, V: shpAlign(poly.C, false) };
+    return null;
+  }
+
+  // raw：頁面座標的點；k：畫面縮放（太小的形狀不校正，用畫面像素判斷）；step：輸出點的間距（頁面座標）
+  function recognizeShape(raw, k, step) {
+    const P = [];
+    for (const q of raw) {
+      const l = P[P.length - 1];
+      if (!l || Math.hypot(q.x - l.x, q.y - l.y) > 0.05) P.push(q);
+    }
+    if (P.length < 5) return null;
+    let x0 = Infinity;
+    let y0 = Infinity;
+    let x1 = -Infinity;
+    let y1 = -Infinity;
+    let L = 0;
+    P.forEach((q, i) => {
+      x0 = Math.min(x0, q.x);
+      y0 = Math.min(y0, q.y);
+      x1 = Math.max(x1, q.x);
+      y1 = Math.max(y1, q.y);
+      if (i) L += Math.hypot(q.x - P[i - 1].x, q.y - P[i - 1].y);
+    });
+    const D = Math.hypot(x1 - x0, y1 - y0);
+    if (D * k < 24) return null;   // 太小，多半是手寫的字
+    let r = null;
+    // 頭尾接近：當成封閉的形狀。畫過頭（尾巴越過起點）或起點前多畫的一小段先修掉
+    if (L > 1.8 * D) {
+      const n = P.length;
+      let bj = n - 1;
+      let bd = Math.hypot(P[n - 1].x - P[0].x, P[n - 1].y - P[0].y);
+      for (let j = Math.floor(n * 0.7); j < n; j++) {
+        const d = Math.hypot(P[j].x - P[0].x, P[j].y - P[0].y);
+        if (d < bd) {
+          bd = d;
+          bj = j;
+        }
+      }
+      let bi = 0;
+      for (let i = 1; i < Math.floor(n * 0.3); i++) {
+        const d = Math.hypot(P[i].x - P[bj].x, P[i].y - P[bj].y);
+        if (d < bd) {
+          bd = d;
+          bi = i;
+        }
+      }
+      if (bd < 0.15 * D && bj - bi >= 8) r = shpClosed(P.slice(bi, bj + 1), D, step, k);
+    }
+    if (!r) r = shpOpen(P, D, step, k);
+    if (!r) return null;
+    if (!r.pts) r.pts = shpDense(r.V, r.closed, step);
+    r.name = SHAPE_NAME[r.kind];
+    if (r.kind === 'polygon') r.name = r.V.length <= 8 ? `${'三四五六七八'[r.V.length - 3]}邊形` : '多邊形';
+    return r;
+  }
+
+  // 頂點連成密的點：每隔 step 一點；角落前後各多放一個很近的點，畫出來才是尖角（畫線是用二次曲線接中點）。
+  // 封閉的形狀從第一條邊的中點起筆、也在那裡收筆，頭尾接起來的地方不會落在角上
+  function shpDense(V, closed, step) {
+    const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+    const W = closed ? [mid(V[0], V[1]), ...V.slice(1), V[0], mid(V[0], V[1])] : V;
+    const out = [];
+    for (let i = 0; i < W.length - 1; i++) {
+      const a = W[i];
+      const b = W[i + 1];
+      const len = Math.hypot(b.x - a.x, b.y - a.y);
+      if (len < 1e-6) continue;
+      const ux = (b.x - a.x) / len;
+      const uy = (b.y - a.y) / len;
+      const e = Math.min(Math.max(step * 0.1, 0.2), len * 0.1);
+      out.push({ x: a.x, y: a.y });
+      if (i > 0) out.push({ x: a.x + ux * e, y: a.y + uy * e });
+      const cnt = Math.floor(len / step);
+      for (let j = 1; j < cnt; j++) out.push({ x: a.x + (ux * j * len) / cnt, y: a.y + (uy * j * len) / cnt });
+      if (i < W.length - 2) out.push({ x: b.x - ux * e, y: b.y - uy * e });
+    }
+    out.push({ ...W[W.length - 1] });
+    return out;
+  }
+
+  // 畫完停住：筆在畫面上幾乎不動（3 個畫面像素內）超過這麼久，就試著校正成標準形狀
+  const HOLD_MS = 550;
+  const HOLD_MOVE = 3;
+
+  function snapShape(a) {
+    if (act !== a || a.kind !== 'draw' || a.snapped || !ui.shapeSnap || !live || live.s !== a.s) return;
+    addTail(a);
+    const s = a.s;
+    const p = s.p;
+    const n = p.length / 3;
+    if (n < 5) return;
+    const pts = [];
+    let prs = 0;
+    for (let i = 0; i < n; i++) {
+      pts.push({ x: p[i * 3], y: p[i * 3 + 1] });
+      prs += p[i * 3 + 2];
+    }
+    const k = live.view.k;
+    const r = recognizeShape(pts, k, 6 / k);
+    if (!r) return;
+    // 校正後粗細一致：用這一筆的平均壓力
+    const pr = Math.round((prs / n) * 100) / 100;
+    const np = [];
+    for (const q of r.pts) {
+      const x = r1(q.x);
+      const y = r1(q.y);
+      const m = np.length;
+      if (m && np[m - 3] === x && np[m - 2] === y) continue;
+      np.push(x, y, pr);
+    }
+    if (np.length < 6) return;
+    a.rough = { ...s, p };
+    s.p = np;
+    a.snapped = r.kind;
+    // 墨水層改畫校正後的樣子；之後筆再動也不會加線，抬筆就定案
+    tipClear();
+    inkClear();
+    inkStart(s, live.view);
+    inkAdvance(true);
+    if (ui.snapHint < 3) {
+      ui.snapHint++;
+      saveUI();
+      flash(`已校正成${r.name}。按一次復原可以回到手畫的樣子；不想要可以到筆盒「…」關掉「畫完停住校正形狀」。`, 5000);
+    }
+  }
+
   // 手寫防抖：Safari 給的 Pencil 座標是整數（一格 1 個 CSS 像素），慢慢寫的時候線會一格一格地抖。
   // 用 One Euro filter（Casiez 2012）：慢的時候濾得多（抖動最明顯），快的時候截止頻率跟著拉高，幾乎不延遲
   const SMOOTH_MIN_HZ = 5;
@@ -6018,6 +6815,10 @@
       // 防抖只給 Pencil 和手指；滑鼠的座標本來就穩
       f: ui.smooth && e.pointerType !== 'mouse' ? makeSmoother() : null,
       prS: null,
+      hold: null,       // 停住偵測：最近一次明顯移動的位置
+      holdT: 0,
+      snapped: null,    // 已校正成哪一種形狀
+      rough: null,      // 校正前手畫的那一筆（復原一次回到它）
     };
     act.hist = [{ x: e.clientX, y: e.clientY, t: e.timeStamp }];
     addPoint(e, e.pointerType);
@@ -6029,6 +6830,7 @@
   function moveAct(e) {
     const v = V();
     if (act.kind === 'draw') {
+      if (act.snapped) return;
       const evs = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [];
       for (const ce of evs) addPoint(ce, e.pointerType);
       // 合併事件不一定包含最新的位置，補上這個事件本身（重複的點會被濾掉）
@@ -6043,6 +6845,13 @@
         inkAdvance(false);
         live.pred = predictTail(e);
         tipDraw(live.pred);
+      }
+      // 停住偵測：明顯移動就重新計時
+      if (ui.shapeSnap && (!act.hold || Math.hypot(e.clientX - act.hold.x, e.clientY - act.hold.y) > HOLD_MOVE)) {
+        const a = act;
+        a.hold = { x: e.clientX, y: e.clientY };
+        clearTimeout(a.holdT);
+        a.holdT = setTimeout(() => snapShape(a), HOLD_MS);
       }
     } else if (act.kind === 'erase') {
       eraseAt(toPage(e.clientX, e.clientY));
@@ -6119,10 +6928,11 @@
     const a = act;
     act = null;
     if (a.kind === 'draw') {
+      clearTimeout(a.holdT);
       if (!(cancelled && a.pointerType === 'touch') && a.s.p.length) {
-        if (!cancelled) addTail(a);
+        if (!cancelled && !a.snapped) addTail(a);
         inkFinish();
-        commitStroke(a.s);
+        commitStroke(a.s, a.rough);
       } else {
         inkAbort();
         scheduleDraw();
@@ -6695,6 +7505,16 @@
         },
       },
       {
+        label: '畫完停住校正形狀（直線、方框、圓、星形…）',
+        sw: ui.shapeSnap,
+        keep: true,
+        run: (b) => {
+          ui.shapeSnap = !ui.shapeSnap;
+          saveUI();
+          b.querySelector('.switch').classList.toggle('on', ui.shapeSnap);
+        },
+      },
+      {
         label: '手寫防抖（濾掉筆跡的細小抖動）',
         sw: ui.smooth,
         keep: true,
@@ -7057,6 +7877,7 @@
   window.TimingPad = {
     nb,
     ui,
+    recognizeShape,
     get doc() { return doc; },
     openEditor,
     closeEditor,
