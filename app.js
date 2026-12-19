@@ -22,7 +22,7 @@
 'use strict';
 (() => {
   // ---------- 常數 ----------
-  const APP_VERSION = '0.17.0';
+  const APP_VERSION = '0.17.1';
   const NB_KEY = 'timingpad.notebook.v2';
   const UI_KEY = 'timingpad.ui.v2';
   const OLD_DOC_KEY = 'timingpad.doc.v1';
@@ -3890,6 +3890,7 @@
         `每次處理 平均 ${f1(s.moves ? s.hSum / s.moves : 0)} 最大 ${f1(s.hMax)} ms`,
         `畫面 最慢一格 ${Math.round(s.fMax)} ms，超過 25 ms 的有 ${s.fLong} 格`,
         `預測來源 ${s.predSrc || '沒用到'}`,
+        `形狀校正 ${ui.shapeSnap ? '開' : '關'}  上一次：${snapLast || '還沒有'}`,
         `座標 ${s.cN ? (s.cFrac ? `有小數（${Math.round((s.cFrac * 100) / s.cN)}%）` : '全是整數') : '沒有'}  防抖 ${ui.smooth ? '開' : '關'}`,
         s.prN ? `壓力 平均 ${(s.prSum / s.prN).toFixed(2)} 最大 ${s.prMax.toFixed(2)}` : '壓力 沒有（不是 Pencil）',
       );
@@ -5842,6 +5843,8 @@
     diamond: '菱形', quad: '四邊形', polygon: '多邊形', star: '星形', circle: '圓形', ellipse: '橢圓',
   };
 
+  // 上一次辨識的結果或認不出來的原因（效能診斷會顯示）
+  let shpWhy = '';
   const shpMean = (a) => a.reduce((s, v) => s + v, 0) / a.length;
   const shpStd = (a) => {
     const m = shpMean(a);
@@ -5961,7 +5964,7 @@
         const dn = Math.hypot(Q[V[j]].x - Q[V[(j + 1) % m]].x, Q[V[j]].y - Q[V[(j + 1) % m]].y);
         const near = (closed || j > 1 ? Math.min(gp, dp < minDist ? 0 : Infinity) : Infinity) < minGap ||
           (closed || j < m - 2 ? Math.min(gn, dn < minDist ? 0 : Infinity) : Infinity) < minGap;
-        const sc = near ? t - 1000 : t;
+        const sc = near && t < 65 ? t - 1000 : t;
         if (sc < ws) {
           ws = sc;
           worst = j;
@@ -6043,8 +6046,8 @@
     return out;
   }
 
-  // 每條邊要夠直：屬於這條邊的點離邊最遠不超過邊長的 10%（加一點手抖的餘裕）
-  function shpStraight(Q, V, C, closed, slack) {
+  // 每條邊要夠直：屬於這條邊的點（兩端各略過 25%，那是圓角）離邊最遠不超過邊長的 10% 加整體大小的 3%
+  function shpStraight(Q, V, C, closed, slack, D) {
     const n = Q.length;
     const m = V.length;
     for (let j = 0; j < (closed ? m : m - 1); j++) {
@@ -6053,8 +6056,8 @@
       const len = Math.hypot(b.x - a.x, b.y - a.y);
       let i1 = V[(j + 1) % m];
       if (i1 <= V[j]) i1 += n;
-      const cut = Math.floor((i1 - V[j]) * 0.1);
-      for (let i = V[j] + cut; i <= i1 - cut; i++) if (shpDist(Q[i % n], a, b) > 0.1 * len + slack) return false;
+      const cut = Math.floor((i1 - V[j]) * 0.25);
+      for (let i = V[j] + cut; i <= i1 - cut; i++) if (shpDist(Q[i % n], a, b) > 0.1 * len + 0.03 * D + slack) return false;
     }
     return true;
   }
@@ -6239,7 +6242,8 @@
   function shpQuad(C, T) {
     const dia = shpDiamond(C);
     if (dia) return dia;
-    if (T.every((t) => Math.abs(Math.abs(t) - 90) < 18)) {
+    const dev = T.map((t) => Math.abs(Math.abs(t) - 90));
+    if (shpMean(dev) < 15 && Math.max(...dev) < 28) {
       // 方向：四條邊的角度乘 4 再平均，得到 mod 90 度的方向
       let cs = 0;
       let sn = 0;
@@ -6345,9 +6349,13 @@
     const rad = C.map((p) => Math.hypot(p.x - gx, p.y - gy));
     const ang = C.map((p) => Math.atan2(p.y - gy, p.x - gx));
     // 一筆畫的五角星：五個尖角、繞兩圈
+    if (m > 5 && m <= 7 && Math.abs(wind) === 2) {
+      const keep = T.map((t, j) => [Math.abs(t), j]).sort((a, b) => b[0] - a[0]).slice(0, 5).map((x) => x[1]).sort((a, b) => a - b);
+      return shpPolygon(keep.map((j) => C[j]));
+    }
     if (m === 5 && Math.abs(wind) === 2) {
       const R = shpMean(rad);
-      if (shpStd(rad) > 0.2 * R) return null;
+      if (shpStd(rad) > 0.3 * R) return null;
       const phi = shpUpright(ang[0], 72);
       const s = shpWrap(ang[1] - ang[0]) > 0 ? 1 : -1;
       const V = [];
@@ -6402,6 +6410,84 @@
     return { kind: m === 4 ? 'quad' : 'polygon', closed: true, V: shpAlign(C, true) };
   }
 
+  // 長方形另外用外框來配：角畫成大圓弧（例如一頭是半圓的長條），找角的方法會漏掉角，用這個補。
+  // 外框轉到面積最小的方向，四邊用 1%、99% 分位數（起筆的小鉤、畫過頭的尾巴不會把框撐大）
+  function shpRectFit(Q) {
+    let bt = 0;
+    let ba = Infinity;
+    for (let d = -45; d < 45; d++) {
+      const c = Math.cos(d * DEG);
+      const s = Math.sin(d * DEG);
+      let u0 = Infinity;
+      let u1 = -Infinity;
+      let v0 = Infinity;
+      let v1 = -Infinity;
+      for (const q of Q) {
+        const u = q.x * c + q.y * s;
+        const v = -q.x * s + q.y * c;
+        if (u < u0) u0 = u;
+        if (u > u1) u1 = u;
+        if (v < v0) v0 = v;
+        if (v > v1) v1 = v;
+      }
+      const a = (u1 - u0) * (v1 - v0);
+      if (a < ba) {
+        ba = a;
+        bt = d * DEG;
+      }
+    }
+    const c = Math.cos(bt);
+    const s = Math.sin(bt);
+    const U = Q.map((q) => q.x * c + q.y * s);
+    const W = Q.map((q) => -q.x * s + q.y * c);
+    const su = U.slice().sort((a, b) => a - b);
+    const sw = W.slice().sort((a, b) => a - b);
+    const pick = (a, f) => a[Math.round(f * (a.length - 1))];
+    const u0 = pick(su, 0.01);
+    const u1 = pick(su, 0.99);
+    const v0 = pick(sw, 0.01);
+    const v1 = pick(sw, 0.99);
+    let err = 0;
+    for (let i = 0; i < Q.length; i++) {
+      const u = U[i];
+      const v = W[i];
+      const du = Math.max(u0 - u, 0, u - u1);
+      const dv = Math.max(v0 - v, 0, v - v1);
+      const d = du || dv ? Math.hypot(du, dv) : Math.min(u - u0, u1 - u, v - v0, v1 - v);
+      err += d * d;
+    }
+    return { t: bt, u0, u1, v0, v1, err: Math.sqrt(err / Q.length) };
+  }
+
+  function shpRectOut(rf) {
+    let { t, u0, u1, v0, v1 } = rf;
+    if (Math.abs(t) < 8 * DEG) {
+      // 擺正：外框在原本的座標重算
+      const c0 = Math.cos(t);
+      const s0 = Math.sin(t);
+      const P = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]].map(([u, v]) => ({ x: u * c0 - v * s0, y: u * s0 + v * c0 }));
+      t = 0;
+      u0 = shpMean([P[0].x, P[3].x]);
+      u1 = shpMean([P[1].x, P[2].x]);
+      v0 = shpMean([P[0].y, P[1].y]);
+      v1 = shpMean([P[2].y, P[3].y]);
+    }
+    let kind = 'rect';
+    const w = u1 - u0;
+    const h = v1 - v0;
+    if (Math.abs(w - h) < 0.08 * Math.max(w, h)) {
+      const e = (w + h) / 4;
+      const uc = (u0 + u1) / 2;
+      const vc = (v0 + v1) / 2;
+      [u0, u1, v0, v1] = [uc - e, uc + e, vc - e, vc + e];
+      kind = 'square';
+    }
+    const c = Math.cos(t);
+    const s = Math.sin(t);
+    const V = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]].map(([u, v]) => ({ x: u * c - v * s, y: u * s + v * c }));
+    return { kind, closed: true, V };
+  }
+
   function shpClosed(P, D, step, k) {
     const { pts: Q, L } = shpResample(P, 128, true);
     const n = Q.length;
@@ -6434,18 +6520,31 @@
     const w = Math.max(4, Math.round(8 / ((L * k) / n)));
     const V = shpSharp(Q, shpClean(Q, idx.map((i) => i % n), true, Math.round(n * 0.03), 0.12 * D), true, w);
     let poly = null;
+    let why = `找到 ${V.length} 個角`;
     if (V.length >= 3 && V.length <= 16) {
       const C = shpCorners(Q, V, true, D);
-      if (shpStraight(Q, V, C, true, 2 / k)) poly = { C, err: shpPolyErr(Q, C, true) };
+      if (shpStraight(Q, V, C, true, 2 / k, D)) poly = { C, err: shpPolyErr(Q, C, true) };
+      else why = `找到 ${V.length} 個角，但邊不夠直`;
     }
     const ell = shpEllipse(Q);
     const polyOk = poly && poly.err < 0.022 * D;
     const ellOk = ell && ell.err < 0.03 * D;
+    if (poly && !polyOk) why = `找到 ${V.length} 個角，但線離直線太遠`;
+    const rf = shpRectFit(Q);
+    const rectOk = rf.err < 0.04 * D && (!ell || rf.err < ell.err * 0.9);
     if (polyOk && (!ellOk || poly.err < ell.err * 0.6)) {
       const r = shpPolygon(poly.C);
+      // 找角的結果是一般的四邊形、多邊形，但外框配得一樣好：潦草的方框（多切出一個角，或一條邊歪了）
+      // 四邊形的角平均歪超過 22 度（例如流程圖的平行四邊形）就照原樣
+      const m4 = poly.C.length;
+      const skew = m4 === 4 ? shpMean(poly.C.map((c, j) => Math.abs(Math.abs(shpTurn(poly.C[(j + 3) % 4], c, poly.C[(j + 1) % 4])) - 90))) : 0;
+      if (r && (r.kind === 'quad' || r.kind === 'polygon') && skew < 22 && rectOk && rf.err < poly.err * 1.5 + 0.02 * D) return shpRectOut(rf);
       if (r) return r;
+      why = `找到 ${V.length} 個角，但認不出是哪種形狀`;
     }
+    if (rectOk) return shpRectOut(rf);
     if (ellOk) return shpEllipsePts(ell, step);
+    shpWhy = `封閉的形狀，${why}，也不像方框或圓`;
     return null;
   }
 
@@ -6483,7 +6582,7 @@
     if (V.length >= 3 && V.length <= 5) {
       const C = shpCorners(Q, V, false, D);
       const err = shpPolyErr(Q, C, false);
-      let ok = err < 0.02 * D && shpStraight(Q, V, C, false, 2 / k);
+      let ok = err < 0.02 * D && shpStraight(Q, V, C, false, 2 / k, D);
       for (let j = 1; j < C.length; j++) if (Math.hypot(C[j].x - C[j - 1].x, C[j].y - C[j - 1].y) < 0.08 * L) ok = false;
       if (ok) poly = { C, err };
     }
@@ -6494,6 +6593,7 @@
       return { kind: 'arc', closed: false, pts };
     }
     if (poly) return { kind: 'polyline', closed: false, V: shpAlign(poly.C, false) };
+    shpWhy = `沒有閉合（頭尾差 ${Math.round((c / D) * 100)}%），也不是直線、弧線或折線`;
     return null;
   }
 
@@ -6518,6 +6618,7 @@
       if (i) L += Math.hypot(q.x - P[i - 1].x, q.y - P[i - 1].y);
     });
     const D = Math.hypot(x1 - x0, y1 - y0);
+    shpWhy = '太小';
     if (D * k < 24) return null;   // 太小，多半是手寫的字
     let r = null;
     // 頭尾接近：當成封閉的形狀。畫過頭（尾巴越過起點）或起點前多畫的一小段先修掉
@@ -6540,10 +6641,14 @@
           bi = i;
         }
       }
-      if (bd < 0.15 * D && bj - bi >= 8) r = shpClosed(P.slice(bi, bj + 1), D, step, k);
+      if (bd < 0.18 * D && bj - bi >= 8) r = shpClosed(P.slice(bi, bj + 1), D, step, k);
     }
+    const closedWhy = r ? '' : shpWhy;
     if (!r) r = shpOpen(P, D, step, k);
-    if (!r) return null;
+    if (!r) {
+      if (closedWhy.startsWith('封閉')) shpWhy = closedWhy;
+      return null;
+    }
     if (!r.pts) r.pts = shpDense(r.V, r.closed, step);
     r.name = SHAPE_NAME[r.kind];
     if (r.kind === 'polygon') r.name = r.V.length <= 8 ? `${'三四五六七八'[r.V.length - 3]}邊形` : '多邊形';
@@ -6576,6 +6681,7 @@
 
   // 畫完停住：筆在畫面上幾乎不動（3 個畫面像素內）超過這麼久，就試著校正成標準形狀
   const HOLD_MS = 550;
+  let snapLast = '';   // 上一次停住時的辨識結果（效能診斷顯示）
   const HOLD_MOVE = 3;
 
   function snapShape(a) {
@@ -6593,7 +6699,22 @@
     }
     const k = live.view.k;
     const r = recognizeShape(pts, k, 6 / k);
-    if (!r) return;
+    snapLast = r ? `校正成${r.name}` : `認不出：${shpWhy}`;
+    if (!r) {
+      // 大的形狀停住了卻認不出來：告訴使用者原因（寫字時的小停頓不顯示）
+      let x0 = Infinity;
+      let y0 = Infinity;
+      let x1 = -Infinity;
+      let y1 = -Infinity;
+      for (const q of pts) {
+        x0 = Math.min(x0, q.x);
+        y0 = Math.min(y0, q.y);
+        x1 = Math.max(x1, q.x);
+        y1 = Math.max(y1, q.y);
+      }
+      if (Math.hypot(x1 - x0, y1 - y0) * k >= 100) flash(`停住了，但認不出形狀：${shpWhy}。照手畫的樣子保留。`, 3000);
+      return;
+    }
     // 校正後粗細一致：用這一筆的平均壓力
     const pr = Math.round((prs / n) * 100) / 100;
     const np = [];
