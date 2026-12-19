@@ -17,7 +17,7 @@
 'use strict';
 (() => {
   // ---------- 常數 ----------
-  const APP_VERSION = '0.8.0';
+  const APP_VERSION = '0.9.0';
   const NB_KEY = 'timingpad.notebook.v2';
   const UI_KEY = 'timingpad.ui.v2';
   const OLD_DOC_KEY = 'timingpad.doc.v1';
@@ -621,7 +621,7 @@
 
   function updateHint() {
     const warn = storageFull
-      ? '⚠ 瀏覽器的儲存空間不夠（圖片太大或太多），最近的修改沒存到；請用分享圖示的「儲存筆記檔」備份，或刪掉用不到的圖片。'
+      ? '⚠ 筆記沒存進去（儲存空間不夠，或瀏覽器擋下），最近的修改可能會遺失；請用分享圖示的「儲存筆記檔」備份，或刪掉用不到的圖片。'
       : '';
     const msg = flashMsg || warn;
     // 筆記：浮動提示，沒有訊息就隱藏
@@ -1544,30 +1544,206 @@
 
   const nbData = () => ({ app: 'TimingPad', version: 2, title: nb.title, strokes: nb.strokes, items: nb.items });
 
-  function nbSaveNow() {
-    clearTimeout(nbSaveTimer);
-    const before = storageFull;
+  // ---------- 存檔：IndexedDB（容量大、存檔不卡畫面）；開不了才退回 localStorage ----------
+  // 筆畫座標壓成整數存（x、y 乘 10，壓力乘 100），每一筆只壓一次
+  const IDB_NAME = 'timingpad';
+  const IDB_STORE = 'kv';
+  const IDB_KEY = 'notebook';
+  let idb = null;
+  let useIdb = false;     // 這次開啟用 IndexedDB 存
+  let nbReady = false;    // 筆記讀進來之前不接受修改，也不存檔，避免空白筆記蓋掉存檔
+  let saving = false;
+  let saveAgain = false;
+  let unsavedSince = 0;
+  const packed = new WeakMap();
+
+  function packStroke(s) {
+    let q = packed.get(s);
+    if (q) return q;
+    const p = s.p;
+    q = new Int32Array(p.length);
+    for (let i = 0; i < p.length; i += 3) {
+      q[i] = Math.round(p[i] * 10);
+      q[i + 1] = Math.round(p[i + 1] * 10);
+      q[i + 2] = Math.round(p[i + 2] * 100);
+    }
+    packed.set(s, q);
+    return q;
+  }
+
+  // 所有筆畫的座標接成一個整數陣列（存進 IndexedDB 只要一次記憶體拷貝），
+  // 每一筆記 [點數×3, 樣式編號]，樣式（筆種、顏色、粗細、壓力）另外列一張表
+  function packStrokes(list) {
+    const styles = [];
+    const styleIdx = new Map();
+    const meta = new Int32Array(list.length * 2);
+    const qs = new Array(list.length);
+    let total = 0;
+    for (let i = 0; i < list.length; i++) {
+      const s = list[i];
+      const q = packStroke(s);
+      qs[i] = q;
+      total += q.length;
+      const key = `${s.t}|${s.c}|${s.w}|${s.pr}`;
+      let si = styleIdx.get(key);
+      if (si === undefined) {
+        si = styles.length;
+        styles.push({ t: s.t, c: s.c, w: s.w, pr: s.pr });
+        styleIdx.set(key, si);
+      }
+      meta[i * 2] = q.length;
+      meta[i * 2 + 1] = si;
+    }
+    const pts = new Int32Array(total);
+    let off = 0;
+    for (const q of qs) {
+      pts.set(q, off);
+      off += q.length;
+    }
+    return { pts, meta, styles };
+  }
+
+  function unpackStrokes(rec) {
+    const { pts, meta, styles } = rec;
+    if (!(pts instanceof Int32Array) || !(meta instanceof Int32Array) || !Array.isArray(styles)) return [];
+    const out = [];
+    let off = 0;
+    for (let i = 0; i < meta.length; i += 2) {
+      const len = meta[i];
+      const st = styles[meta[i + 1]] || {};
+      const p = new Array(len);
+      for (let j = 0; j < len; j += 3) {
+        p[j] = pts[off + j] / 10;
+        p[j + 1] = pts[off + j + 1] / 10;
+        p[j + 2] = pts[off + j + 2] / 100;
+      }
+      off += len;
+      out.push({ t: st.t, c: st.c, w: st.w, pr: st.pr, p });
+    }
+    return out;
+  }
+
+  function idbOpen() {
+    return new Promise((resolve) => {
+      let req;
+      try {
+        req = indexedDB.open(IDB_NAME, 1);
+      } catch {
+        resolve(null);
+        return;
+      }
+      req.onupgradeneeded = () => req.result.createObjectStore(IDB_STORE);
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onclose = () => { if (idb === db) idb = null; };   // 系統關掉連線時，下次存檔重開
+        // 資料庫要升級或被刪除時讓出連線，不要卡住對方
+        db.onversionchange = () => {
+          db.close();
+          if (idb === db) idb = null;
+        };
+        resolve(db);
+      };
+      req.onerror = () => resolve(null);
+      req.onblocked = () => resolve(null);
+    });
+  }
+
+  function idbGet(key) {
+    return new Promise((resolve, reject) => {
+      const req = idb.transaction(IDB_STORE, 'readonly').objectStore(IDB_STORE).get(key);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  // 存好（交易完成）才 resolve
+  async function idbPut(key, value) {
+    if (!idb) idb = await idbOpen();
+    if (!idb) throw new Error('IndexedDB 開不了');
+    await new Promise((resolve, reject) => {
+      const tx = idb.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).put(value, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+  }
+
+  function setStorageFull(v) {
+    if (storageFull === v) return;
+    storageFull = v;
+    updateHint();
+  }
+
+  // 存檔內容：陣列都是換新不改舊，所以這個快照之後不會再變
+  const nbRecord = () => ({ app: 'TimingPad', version: 3, title: nb.title, items: nb.items, ink: packStrokes(nb.strokes) });
+
+  function writeIdb() {
+    const rec = nbRecord();
+    // 連線被系統關掉時重開再試一次
+    return idbPut(IDB_KEY, rec).catch(() => {
+      idb = null;
+      return idbPut(IDB_KEY, rec);
+    });
+  }
+
+  function saveLocal() {
     try {
       localStorage.setItem(NB_KEY, JSON.stringify(nbData()));
-      storageFull = false;
+      setStorageFull(false);
+      return true;
     } catch {
-      storageFull = true;
+      setStorageFull(true);
+      return false;
     }
-    if (before !== storageFull) updateHint();
-    return !storageFull;
   }
 
+  function nbSaveNow() {
+    clearTimeout(nbSaveTimer);
+    if (!nbReady) return;
+    unsavedSince = 0;
+    if (!useIdb) {
+      saveLocal();
+      return;
+    }
+    if (saving) {
+      saveAgain = true;
+      return;
+    }
+    saving = true;
+    writeIdb()
+      .then(() => setStorageFull(false), () => setStorageFull(true))
+      .finally(() => {
+        saving = false;
+        if (saveAgain) {
+          saveAgain = false;
+          nbSaveNow();
+        }
+      });
+  }
+
+  // 停筆一下才存；Pencil 按著的時候不存，免得寫字中途卡一下。一直沒停筆也最多 15 秒存一次（在兩筆之間）
   function nbSaveSoon() {
     clearTimeout(nbSaveTimer);
-    nbSaveTimer = setTimeout(nbSaveNow, 400);
+    if (!unsavedSince) unsavedSince = performance.now();
+    nbSaveTimer = setTimeout(nbSaveIdle, performance.now() - unsavedSince > 15000 ? 0 : 800);
   }
 
-  function loadNotebook() {
+  function nbSaveIdle() {
+    if (act && act.kind === 'draw') {
+      nbSaveTimer = setTimeout(nbSaveIdle, 300);
+      return;
+    }
+    nbSaveNow();
+  }
+
+  // 舊的存法：localStorage。回傳讀到的是哪一種：'nb' 筆記、'old' 更舊的版本、'new' 第一次開
+  function loadLocal() {
     try {
       const raw = localStorage.getItem(NB_KEY);
       if (raw) {
         Object.assign(nb, normalizeNotebook(JSON.parse(raw)));
-        return;
+        return 'nb';
       }
     } catch { /* 讀不到就重建 */ }
     // 第一次開，或從舊版（單張時序圖＋側邊手繪）升級
@@ -1580,10 +1756,40 @@
     try {
       strokes = normalizeStrokes(JSON.parse(localStorage.getItem(OLD_SKETCH_KEY) || '[]'));
     } catch { /* 略過 */ }
-    if (!items.length && !strokes.length) items = [{ id: uid(), type: 'timing', x: 40, y: 40, doc: sampleDoc() }];
+    const fresh = !items.length && !strokes.length;
+    if (fresh) items = [{ id: uid(), type: 'timing', x: 40, y: 40, doc: sampleDoc() }];
     nb.items = items;
     nb.strokes = strokes;
-    if (nbSaveNow()) {
+    return fresh ? 'new' : 'old';
+  }
+
+  async function loadNotebook() {
+    if (typeof indexedDB !== 'undefined') idb = await idbOpen();
+    if (idb) {
+      try {
+        const rec = await idbGet(IDB_KEY);
+        useIdb = true;
+        if (rec) {
+          Object.assign(nb, normalizeNotebook({ title: rec.title, items: rec.items, strokes: rec.ink ? unpackStrokes(rec.ink) : [] }));
+          nbReady = true;
+          return;
+        }
+      } catch {
+        // 讀不出來就這次不用 IndexedDB，免得蓋掉裡面的筆記
+        useIdb = false;
+      }
+    }
+    const from = loadLocal();
+    nbReady = true;
+    if (useIdb) {
+      // 舊版存在 localStorage 的筆記搬進 IndexedDB；確定存好才刪掉 localStorage 裡的
+      try {
+        await writeIdb();
+        localStorage.removeItem(NB_KEY);
+        localStorage.removeItem(OLD_DOC_KEY);
+        localStorage.removeItem(OLD_SKETCH_KEY);
+      } catch { /* 下次開啟再搬 */ }
+    } else if (from !== 'nb' && saveLocal()) {
       localStorage.removeItem(OLD_DOC_KEY);
       localStorage.removeItem(OLD_SKETCH_KEY);
     }
@@ -1596,15 +1802,35 @@
   }
 
   // 筆畫與時序圖都視為不可變物件：改動時換成新陣列，復原紀錄只存陣列參照
-  function nbCommit(next) {
+  // keepBase：底圖已經是新的樣子（例如橡皮擦），不必整頁重畫
+  function nbCommit(next, keepBase) {
+    if (!nbReady) return;
     pushNbHistory({ strokes: nb.strokes, items: nb.items, title: nb.title });
     if (next.strokes) nb.strokes = next.strokes;
     if (next.items) nb.items = next.items;
-    nbChanged();
+    nbChanged(keepBase);
   }
 
-  function nbChanged() {
-    baseDirty = true;
+  // 新的一筆：手寫在最上層，直接疊到現有的底圖上就跟整頁重畫的結果一樣，不必重畫整頁
+  function commitStroke(s) {
+    if (!nbReady) return;
+    pushNbHistory({ strokes: nb.strokes, items: nb.items, title: nb.title });
+    nb.strokes = nb.strokes.concat([s]);
+    if (!baseDirty && baseView) {
+      const c = base.getContext('2d');
+      const { x, y, k } = baseView;
+      c.setTransform(dpr * k, 0, 0, dpr * k, -x * dpr * k, -y * dpr * k);
+      paintStroke(c, s);
+    } else {
+      baseDirty = true;
+    }
+    scheduleDraw();
+    nbSaveSoon();
+    renderRail();
+  }
+
+  function nbChanged(keepBase) {
+    if (!keepBase) baseDirty = true;
     scheduleDraw();
     nbSaveSoon();
     renderRail();
@@ -1630,6 +1856,20 @@
   //  筆記：畫布繪製
   // =====================================================================
   const base = document.createElement('canvas');
+  let baseView = null;      // 底圖是用哪個視角畫的
+  let lastRebuildMs = 0;    // 上一次整頁重畫花多久（含把底圖畫到畫面上）
+  let lastRebuildPts = 0;   // 上一次整頁重畫畫了幾個點
+  let baseDirtyRect = null; // 只有這一塊要重畫（頁面座標），例如橡皮擦擦過的地方
+  // 整頁重畫慢不慢：時間只量得到一部分（算繪可能在別的執行緒），所以也看點數
+  const slowBase = () => lastRebuildMs >= 12 || lastRebuildPts > 60000;
+
+  function markDirtyRect(b) {
+    if (baseDirty || !b) return;
+    baseDirtyRect = baseDirtyRect
+      ? { x0: Math.min(baseDirtyRect.x0, b.x0), y0: Math.min(baseDirtyRect.y0, b.y0), x1: Math.max(baseDirtyRect.x1, b.x1), y1: Math.max(baseDirtyRect.y1, b.y1) }
+      : { ...b };
+  }
+  let settleTimer = 0;
   let baseDirty = true;
   let drawQueued = false;
   let cssW = 0;
@@ -1670,13 +1910,120 @@
     return b;
   }
 
-  function paintStroke(c, s) {
+  // 筆畫的路徑只算一次，以座標陣列 p 為鍵快取：筆畫是不可變物件，座標一改就是新的陣列。
+  // 正在畫的那一筆（live）座標還在增加，不快取。
+  const linePaths = new WeakMap();
+  const pressPaths = new WeakMap();
+
+  function linePath(p, n) {
+    const path = new Path2D();
+    path.moveTo(p[0], p[1]);
+    for (let i = 1; i < n - 1; i++) {
+      path.quadraticCurveTo(p[i * 3], p[i * 3 + 1], (p[i * 3] + p[i * 3 + 3]) / 2, (p[i * 3 + 1] + p[i * 3 + 4]) / 2);
+    }
+    path.lineTo(p[(n - 1) * 3], p[(n - 1) * 3 + 1]);
+    return path;
+  }
+
+  // Pencil 壓力筆：沿著平滑曲線取樣，左右各偏移半個筆寬接成一條外框，頭尾是半圓，整筆一次填滿。
+  // 急轉彎處外框會折到，另外在那裡補圓（分開填，不會互相抵銷）。
+  // 舊做法是每一小段各畫一次，字多了以後整頁重畫要好幾百毫秒。回傳 [外框, 轉彎的圓或 null]
+  function pressurePath(s, n) {
+    const p = s.p;
+    const R = (i) => widthAt(s, i) / 2;
+    const xs = [p[0]];
+    const ys = [p[1]];
+    const rs = [R(0)];
+    const push = (x, y, r) => {
+      const i = xs.length - 1;
+      // 太近的取樣點會讓方向算不準，併掉
+      if (Math.abs(x - xs[i]) + Math.abs(y - ys[i]) < 0.05) {
+        rs[i] = Math.max(rs[i], r);
+        return;
+      }
+      xs.push(x);
+      ys.push(y);
+      rs.push(r);
+    };
+    let sx = p[0];
+    let sy = p[1];
+    let sr = rs[0];
+    for (let i = 1; i < n; i++) {
+      const cx = p[i * 3];
+      const cy = p[i * 3 + 1];
+      const cr = R(i);
+      const last = i === n - 1;
+      const ex = last ? cx : (cx + p[i * 3 + 3]) / 2;
+      const ey = last ? cy : (cy + p[i * 3 + 4]) / 2;
+      const er = last ? cr : (cr + R(i + 1)) / 2;
+      const m = Math.max(1, Math.ceil((Math.hypot(cx - sx, cy - sy) + Math.hypot(ex - cx, ey - cy)) / 2));
+      for (let j = 1; j <= m; j++) {
+        const t = j / m;
+        const u = 1 - t;
+        push(u * u * sx + 2 * u * t * cx + t * t * ex, u * u * sy + 2 * u * t * cy + t * t * ey, u * u * sr + 2 * u * t * cr + t * t * er);
+      }
+      sx = ex;
+      sy = ey;
+      sr = er;
+    }
+    const m = xs.length;
+    if (m === 1) {
+      const dot = new Path2D();
+      dot.arc(xs[0], ys[0], Math.max(0.5, rs[0]), 0, Math.PI * 2);
+      return [dot, null];
+    }
+    // 每個取樣點的法向量：用前後兩點的方向
+    const nx = new Array(m);
+    const ny = new Array(m);
+    for (let i = 0; i < m; i++) {
+      const a = Math.max(0, i - 1);
+      const b = Math.min(m - 1, i + 1);
+      let dx = xs[b] - xs[a];
+      let dy = ys[b] - ys[a];
+      let len = Math.hypot(dx, dy);
+      if (len < 1e-6) {
+        dx = xs[i] - xs[a];
+        dy = ys[i] - ys[a];
+        len = Math.hypot(dx, dy) || 1;
+      }
+      nx[i] = -dy / len;
+      ny[i] = dx / len;
+    }
+    const out = new Path2D();
+    out.moveTo(xs[0] + nx[0] * rs[0], ys[0] + ny[0] * rs[0]);
+    for (let i = 1; i < m; i++) out.lineTo(xs[i] + nx[i] * rs[i], ys[i] + ny[i] * rs[i]);
+    const e = m - 1;
+    const ae = Math.atan2(ny[e], nx[e]);
+    out.arc(xs[e], ys[e], rs[e], ae, ae - Math.PI, true);
+    for (let i = m - 2; i >= 0; i--) out.lineTo(xs[i] - nx[i] * rs[i], ys[i] - ny[i] * rs[i]);
+    const a0 = Math.atan2(ny[0], nx[0]);
+    out.arc(xs[0], ys[0], rs[0], a0 + Math.PI, a0, true);
+    out.closePath();
+    // 急轉彎（或筆寬比取樣間距大很多的轉彎）外框會折到，補圓
+    let corners = null;
+    for (let i = 1; i < m - 1; i++) {
+      const ax = xs[i] - xs[i - 1];
+      const ay = ys[i] - ys[i - 1];
+      const bx = xs[i + 1] - xs[i];
+      const by = ys[i + 1] - ys[i];
+      const la = Math.hypot(ax, ay);
+      const lb = Math.hypot(bx, by);
+      const cos = (ax * bx + ay * by) / (la * lb);
+      const tanHalf = Math.sqrt(Math.max(0, (1 - cos) / (1 + cos + 1e-9)));
+      if (cos < 0.9 || rs[i] * tanHalf > 0.5 * Math.min(la, lb)) {
+        if (!corners) corners = new Path2D();
+        corners.moveTo(xs[i] + rs[i], ys[i]);
+        corners.arc(xs[i], ys[i], rs[i], 0, Math.PI * 2);
+      }
+    }
+    return [out, corners];
+  }
+
+  function paintStroke(c, s, live) {
     const p = s.p;
     const n = p.length / 3;
     if (!n) return;
     c.save();
-    c.lineCap = 'round';
-    c.lineJoin = 'round';
     c.strokeStyle = s.c;
     c.fillStyle = s.c;
     if (s.t === 'hl') c.globalAlpha = 0.3;
@@ -1685,32 +2032,24 @@
       c.arc(p[0], p[1], Math.max(0.5, widthAt(s, 0) / 2), 0, Math.PI * 2);
       c.fill();
     } else if (!s.pr) {
+      let path = live ? null : linePaths.get(p);
+      if (!path) {
+        path = linePath(p, n);
+        if (!live) linePaths.set(p, path);
+      }
+      c.lineCap = 'round';
+      c.lineJoin = 'round';
       c.lineWidth = s.w;
-      c.beginPath();
-      c.moveTo(p[0], p[1]);
-      for (let i = 1; i < n - 1; i++) {
-        c.quadraticCurveTo(p[i * 3], p[i * 3 + 1], (p[i * 3] + p[i * 3 + 3]) / 2, (p[i * 3 + 1] + p[i * 3 + 4]) / 2);
-      }
-      c.lineTo(p[(n - 1) * 3], p[(n - 1) * 3 + 1]);
-      c.stroke();
+      c.stroke(path);
     } else {
-      // Pencil：每一小段依壓力用不同粗細
-      let sx = p[0];
-      let sy = p[1];
-      for (let i = 1; i < n; i++) {
-        const x = p[i * 3];
-        const y = p[i * 3 + 1];
-        const last = i === n - 1;
-        const ex = last ? x : (x + p[i * 3 + 3]) / 2;
-        const ey = last ? y : (y + p[i * 3 + 4]) / 2;
-        c.lineWidth = (widthAt(s, i - 1) + widthAt(s, i)) / 2;
-        c.beginPath();
-        c.moveTo(sx, sy);
-        c.quadraticCurveTo(x, y, ex, ey);
-        c.stroke();
-        sx = ex;
-        sy = ey;
+      const hit = live ? null : pressPaths.get(p);
+      let paths = hit && hit.w === s.w ? hit.paths : null;
+      if (!paths) {
+        paths = pressurePath(s, n);
+        if (!live) pressPaths.set(p, { w: s.w, paths });
       }
+      c.fill(paths[0]);
+      if (paths[1]) c.fill(paths[1]);
     }
     c.restore();
   }
@@ -1981,9 +2320,9 @@
     }
   }
 
-  function drawGrid(c) {
+  function drawGrid(c, vw = V()) {
     if (!ui.grid) return;
-    const { x, y, k } = V();
+    const { x, y, k } = vw;
     const step = 24 * k;
     if (step < 8) return;
     c.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -1995,48 +2334,103 @@
     }
   }
 
-  function rebuildBase() {
+  // 重畫底圖。rect（頁面座標）有給就只重畫那一塊，用底圖原本的視角；沒給就用目前視角整頁重畫
+  function rebuildBase(rect) {
     if (base.width !== canvas.width || base.height !== canvas.height) {
       base.width = canvas.width;
       base.height = canvas.height;
+      rect = null;
     }
+    if (rect && !baseView) rect = null;
+    const vw = rect ? baseView : { ...V() };
+    const { x, y, k } = vw;
     const c = base.getContext('2d');
+    let cull = { x0: x, y0: y, x1: x + cssW / k, y1: y + cssH / k };
+    c.save();
     c.setTransform(1, 0, 0, 1, 0, 0);
-    c.fillStyle = '#ffffff';
-    c.fillRect(0, 0, base.width, base.height);
-    drawGrid(c);
-    setPageTransform(c);
-    const { x, y, k } = V();
-    const vx1 = x + cssW / k;
-    const vy1 = y + cssH / k;
+    if (rect) {
+      // 切齊裝置像素，邊緣才不會留下半透明的接縫
+      const dx0 = Math.max(0, Math.floor((rect.x0 - x) * k * dpr) - 2);
+      const dy0 = Math.max(0, Math.floor((rect.y0 - y) * k * dpr) - 2);
+      const dx1 = Math.min(base.width, Math.ceil((rect.x1 - x) * k * dpr) + 2);
+      const dy1 = Math.min(base.height, Math.ceil((rect.y1 - y) * k * dpr) + 2);
+      if (dx1 <= dx0 || dy1 <= dy0) {
+        c.restore();
+        return;
+      }
+      c.beginPath();
+      c.rect(dx0, dy0, dx1 - dx0, dy1 - dy0);
+      c.clip();
+      c.fillStyle = '#ffffff';
+      c.fillRect(dx0, dy0, dx1 - dx0, dy1 - dy0);
+      cull = { x0: x + dx0 / dpr / k, y0: y + dy0 / dpr / k, x1: x + dx1 / dpr / k, y1: y + dy1 / dpr / k };
+    } else {
+      c.fillStyle = '#ffffff';
+      c.fillRect(0, 0, base.width, base.height);
+    }
+    drawGrid(c, vw);
+    c.setTransform(dpr * k, 0, 0, dpr * k, -x * dpr * k, -y * dpr * k);
     for (const it of nb.items) {
       if (it.type !== 'timing' && it.type !== 'image') continue;
       if (act && act.kind === 'move' && act.item === it) continue;
       if (drag && drag.hide.has(it.id)) continue;
       const b = itemBox(it);
-      if (b.x1 < x || b.x0 > vx1 || b.y1 < y || b.y0 > vy1) continue;
+      if (b.x1 < cull.x0 || b.x0 > cull.x1 || b.y1 < cull.y0 || b.y0 > cull.y1) continue;
       paintCard(c, it, k);
     }
     // 方塊、元件在時序圖之上，箭頭再上一層，手寫在最上面
     const get = getter();
-    const view = { x0: x, y0: y, x1: vx1, y1: vy1 };
-    paintDiagram(c, get, (it) => !(drag && drag.hide.has(it.id)), view);
+    paintDiagram(c, get, (it) => !(drag && drag.hide.has(it.id)), cull);
     const hideS = act && act.kind === 'lmove' && act.moved && lasso ? lasso.strokes : null;
+    let pts = 0;
     for (const s of nb.strokes) {
       if (hideS && hideS.has(s)) continue;
       const b = strokeBounds(s);
-      if (b.x1 < x || b.x0 > vx1 || b.y1 < y || b.y0 > vy1) continue;
+      if (b.x1 < cull.x0 || b.x0 > cull.x1 || b.y1 < cull.y0 || b.y0 > cull.y1) continue;
       paintStroke(c, s);
+      pts += s.p.length / 3;
     }
-    baseDirty = false;
+    c.restore();
+    if (!rect) {
+      baseDirty = false;
+      baseView = vw;
+      lastRebuildPts = pts;
+    }
+    baseDirtyRect = null;
   }
 
   function drawCanvas() {
     drawQueued = false;
     if (!cssW || !cssH) return;
-    if (baseDirty) rebuildBase();
+    const cv = V();
+    const moved = !baseView || baseView.x !== cv.x || baseView.y !== cv.y || baseView.k !== cv.k;
+    // 捲動、縮放中：整頁重畫得快就每一格重畫；重畫慢（字很多）就先把舊底圖平移縮放頂著，停下來才重畫
+    let t0 = 0;
+    if (baseDirty || (moved && !slowBase())) {
+      t0 = performance.now();
+      rebuildBase(null);
+    } else {
+      if (baseDirtyRect) rebuildBase(baseDirtyRect);
+      if (moved) {
+        clearTimeout(settleTimer);
+        settleTimer = setTimeout(() => {
+          baseDirty = true;
+          scheduleDraw();
+        }, 150);
+      }
+    }
     sctx.setTransform(1, 0, 0, 1, 0, 0);
-    sctx.drawImage(base, 0, 0);
+    const bv = baseView;
+    if (bv.x === cv.x && bv.y === cv.y && bv.k === cv.k) {
+      sctx.drawImage(base, 0, 0);
+    } else {
+      const sc = cv.k / bv.k;
+      sctx.fillStyle = '#ffffff';
+      sctx.fillRect(0, 0, canvas.width, canvas.height);
+      sctx.setTransform(sc, 0, 0, sc, (bv.x - cv.x) * cv.k * dpr, (bv.y - cv.y) * cv.k * dpr);
+      sctx.drawImage(base, 0, 0);
+    }
+    if (t0) lastRebuildMs = performance.now() - t0;
     setPageTransform(sctx);
     const k = V().k;
     if (act && act.kind === 'move') {
@@ -2065,7 +2459,7 @@
       sctx.strokeStyle = '#1f6feb';
       sctx.stroke();
     }
-    if (act && act.kind === 'draw') paintStroke(sctx, act.s);
+    if (act && act.kind === 'draw') paintStroke(sctx, act.s, true);
     if (hover && tool() === 'eraser') {
       sctx.beginPath();
       sctx.arc(hover.x, hover.y, eraseR(), 0, Math.PI * 2);
@@ -2085,8 +2479,8 @@
     requestAnimationFrame(drawCanvas);
   }
 
+  // 視角變了不必馬上整頁重畫：drawCanvas 會看重畫快慢決定要不要先用舊底圖頂著
   function viewChanged() {
-    baseDirty = true;
     scheduleDraw();
     zoomBtn.textContent = `${Math.round(V().k * 100)}%`;
   }
@@ -3861,7 +4255,11 @@
   let badgeDown = null;   // 按著時序圖的「編輯」按鈕：{ pid, id }
   let hoverSnap = null;   // 箭頭模式下滑鼠停在哪個可以黏的點
 
-  const touchPts = () => [...cp.values()].filter((p) => p.type === 'touch');
+  // 手掌：Pencil 下筆時已經碰著螢幕的手指，或下筆中、剛抬筆時碰到的手指，一律不拿來捲動
+  const PALM_MS = 600;
+  let lastPenUp = -1e9;
+  let panOrigin = null;   // 這次捲動開始前的視角；Pencil 下筆時用來把手掌拖動的畫面退回去
+  const touchPts = () => [...cp.values()].filter((p) => p.type === 'touch' && !p.palm);
   // 手指要不要直接拿來捲動：開了「只用 Pencil」而且不是選取工具
   const fingersPan = () => ui.penOnly && tool() !== 'select';
 
@@ -3889,8 +4287,15 @@
     let out;
     let changed = false;
     if (ui.eraser.m === 'object') {
-      out = nb.strokes.filter((s) => !strokeTouched(s, a, q, r));
-      changed = out.length !== nb.strokes.length;
+      out = [];
+      for (const s of nb.strokes) {
+        if (strokeTouched(s, a, q, r)) {
+          changed = true;
+          markDirtyRect(strokeBounds(s));
+        } else {
+          out.push(s);
+        }
+      }
     } else {
       out = [];
       for (const s of nb.strokes) {
@@ -3900,13 +4305,13 @@
         } else {
           out.push(...parts);
           changed = true;
+          markDirtyRect(strokeBounds(s));
         }
       }
     }
     if (changed) {
       nb.strokes = out;
       act.changed = true;
-      baseDirty = true;
     }
     scheduleDraw();
   }
@@ -4069,7 +4474,7 @@
     const a = act;
     act = null;
     if (a.kind === 'draw') {
-      if (!(cancelled && a.pointerType === 'touch') && a.s.p.length) nbCommit({ strokes: nb.strokes.concat([a.s]) });
+      if (!(cancelled && a.pointerType === 'touch') && a.s.p.length) commitStroke(a.s);
       else scheduleDraw();
     } else if (a.kind === 'lasso') {
       if (!cancelled) selectLasso(a.pts);
@@ -4083,9 +4488,10 @@
       scheduleDraw();
     } else if (a.kind === 'erase') {
       if (a.changed) {
+        // 底圖在擦的時候已經一塊一塊更新好了，不用整頁重畫
         const now = nb.strokes;
         nb.strokes = a.before;
-        nbCommit({ strokes: now });
+        nbCommit({ strokes: now }, true);
       }
       scheduleDraw();
     } else if (a.kind === 'move') {
@@ -4172,6 +4578,7 @@
   canvas.addEventListener('pointerdown', (e) => {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     e.preventDefault();
+    if (!nbReady) return;
     if (e.pointerType === 'pen' && !ui.penSeen) {
       ui.penSeen = true;
       ui.penOnly = true;
@@ -4179,8 +4586,24 @@
       renderRail();
       flash('偵測到 Apple Pencil，已開啟「只用 Pencil 畫圖」：手指改成捲動、縮放，點一下時序圖可以編輯。要關掉請按筆盒最下面的「…」。', 7000);
     }
-    // 時序圖的「編輯」按鈕優先，任何模式、任何輸入都能點
-    if (!act && !pan && !badgeDown && !cp.size) {
+    // Pencil 下筆一律優先：手掌先碰到螢幕會被當成手指捲動，這裡取消捲動、把畫面退回原位，
+    // 正在碰螢幕的手指都當成手掌，直到離開螢幕
+    if (e.pointerType === 'pen') {
+      if (pan) {
+        if (panOrigin) {
+          Object.assign(V(), panOrigin);
+          viewChanged();
+          saveUISoon();
+        }
+        pan = null;
+        panOrigin = null;
+      }
+      tapCand = null;
+      for (const q of cp.values()) if (q.type === 'touch') q.palm = true;
+      if (act && act.pointerType === 'touch') cancelAct();
+    }
+    // 時序圖的「編輯」按鈕優先，任何模式、任何輸入都能點（Pencil 不管手掌有沒有碰著螢幕）
+    if (!act && !badgeDown && (e.pointerType === 'pen' || (!pan && !cp.size))) {
       const bid = badgeAt(e.clientX, e.clientY);
       if (bid) {
         badgeDown = { pid: e.pointerId, id: bid };
@@ -4191,8 +4614,8 @@
     }
     // 同一個 pointer 又按下，表示上一次的放開事件漏接了
     if (cp.has(e.pointerId)) canvasPointerEnd({ pointerId: e.pointerId, type: 'pointercancel' });
-    // 用 Pencil 畫的時候，手掌或手指的接觸一律忽略
-    if (e.pointerType === 'touch' && act && act.pointerType === 'pen') return;
+    // 用 Pencil 畫的時候，以及剛抬筆的一小段時間（寫字時手掌常常離開又放回去），手掌或手指的接觸一律忽略
+    if (e.pointerType === 'touch' && ((act && act.pointerType === 'pen') || performance.now() - lastPenUp < PALM_MS)) return;
     try { canvas.setPointerCapture(e.pointerId); } catch { /* 略過 */ }
     cp.set(e.pointerId, { x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY, t: performance.now(), type: e.pointerType });
     if (e.pointerType === 'touch') {
@@ -4200,6 +4623,7 @@
       tapCand = n === 1 && fingersPan() && !act ? { id: e.pointerId } : null;
       if (fingersPan() || n >= 2) {
         if (act && act.pointerType === 'touch') cancelAct();
+        if (!pan) panOrigin = { ...V() };
         startPan();
         return;
       }
@@ -4233,6 +4657,7 @@
       canvasPointerEnd(e);
       return;
     }
+    if (p.palm) return;
     p.x = e.clientX;
     p.y = e.clientY;
     if (tapCand && tapCand.id === e.pointerId && Math.hypot(p.x - p.sx, p.y - p.sy) > 8) tapCand = null;
@@ -4254,6 +4679,8 @@
     const p = cp.get(e.pointerId);
     if (!p) return;
     cp.delete(e.pointerId);
+    if (p.type === 'pen') lastPenUp = performance.now();
+    if (p.palm) return;
     const cancelled = e.type === 'pointercancel' || e.type === 'lostpointercapture';
     if (act && act.pid === e.pointerId) {
       endAct(cancelled);
@@ -4266,6 +4693,7 @@
       if (left && (fingersPan() || left >= 2)) startPan();
       else {
         pan = null;
+        panOrigin = null;
         saveUISoon();
       }
       if (isTap) {
@@ -4763,7 +5191,8 @@
       ui.grid = !ui.grid;
       saveUI();
       renderRail();
-      viewChanged();
+      baseDirty = true;   // 格點畫在底圖上
+      scheduleDraw();
     });
   }
 
@@ -4825,12 +5254,16 @@
   //  啟動
   // =====================================================================
   loadUI();
-  loadNotebook();
   buildRail();
   renderRail();
   updateHint();
   if (firstRun) flash(notebookHint(), 9000);
   new ResizeObserver(resizeStage).observe(stage);
+  const nbLoaded = loadNotebook().then(() => {
+    baseDirty = true;
+    scheduleDraw();
+    renderRail();
+  });
 
   const flushSave = () => {
     if (isEditing()) syncEditor();
@@ -4861,6 +5294,11 @@
     renderPageBlob,
     get selId() { return selId; },
     get lasso() { return lasso; },
+    get nbReady() { return nbReady; },
+    get useIdb() { return useIdb; },
+    nbLoaded,
+    saveNow: nbSaveNow,
+    paintStroke,
     insertShape,
     diagramText,
     setMode,
