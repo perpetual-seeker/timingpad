@@ -22,7 +22,7 @@
 'use strict';
 (() => {
   // ---------- 常數 ----------
-  const APP_VERSION = '0.14.0';
+  const APP_VERSION = '0.15.0';
   const NB_KEY = 'timingpad.notebook.v2';
   const UI_KEY = 'timingpad.ui.v2';
   const OLD_DOC_KEY = 'timingpad.doc.v1';
@@ -583,6 +583,11 @@
     predict: true,         // 筆尖預測：墨水往前多畫一小段，補上畫面延遲
     grid: true,
     view: { x: 0, y: 0, k: 1 },
+    // 首頁（所有白板）
+    screen: 'board',       // 上次停在哪：'board' 白板｜'gallery' 首頁
+    boardId: null,         // 上次打開的白板
+    gView: 'grid',         // 首頁的顯示方式：'grid' 圖像｜'list' 列表
+    gSort: 'date',         // 'date' 依修改日期｜'name' 依名稱
   };
   let firstRun = false;
   let usedSinceLoad = false;   // 這次開啟後有沒有動過筆記（決定新版下載好時能不能直接重新載入）
@@ -620,6 +625,10 @@
       if (o.view && [o.view.x, o.view.y, o.view.k].every(Number.isFinite)) {
         ui.view = { x: o.view.x, y: o.view.y, k: clamp(o.view.k, SK_MIN_K, SK_MAX_K) };
       }
+      if (['board', 'gallery'].includes(o.screen)) ui.screen = o.screen;
+      if (typeof o.boardId === 'string') ui.boardId = o.boardId;
+      if (['grid', 'list'].includes(o.gView)) ui.gView = o.gView;
+      if (['date', 'name'].includes(o.gSort)) ui.gSort = o.gSort;
     } catch { /* 用預設值 */ }
   }
 
@@ -644,6 +653,10 @@
         predict: ui.predict,
         grid: ui.grid,
         view: ui.view,
+        screen: ui.screen,
+        boardId: ui.boardId,
+        gView: ui.gView,
+        gSort: ui.gSort,
       }));
     } catch { /* 略過 */ }
   }
@@ -2005,13 +2018,22 @@
   // 筆畫座標壓成整數存（x、y 乘 10，壓力乘 100），每一筆只壓一次
   const IDB_NAME = 'timingpad';
   const IDB_STORE = 'kv';
-  const IDB_KEY = 'notebook';
+  // 多本白板：'boards' 是清單，每本的內容存在 'board:<id>'，縮圖存在 'thumb:<id>'
+  const IDB_KEY = 'notebook';     // v0.14 以前只有一本筆記，存在這裡；第一次開新版時搬成第一本白板
+  const IDX_KEY = 'boards';
+  const boardKey = (id) => `board:${id}`;
+  const thumbKey = (id) => `thumb:${id}`;
   let idb = null;
   let useIdb = false;     // 這次開啟用 IndexedDB 存
-  let nbReady = false;    // 筆記讀進來之前不接受修改，也不存檔，避免空白筆記蓋掉存檔
+  let nbReady = false;    // 白板讀進來之前不接受修改，也不存檔，避免空白筆記蓋掉存檔
   let saving = false;
   let saveAgain = false;
+  let savePromise = null;
+  let nbDirty = false;    // 有沒有還沒存的修改
+  let thumbDirty = false; // 縮圖是不是舊的
   let unsavedSince = 0;
+  let boards = [];        // 白板清單：[{ id, title, created, updated, th（縮圖時間）, words（搜尋用）, view }]
+  let boardId = null;     // 目前打開的白板；在首頁時是 null
   const packed = new WeakMap();
 
   function packStroke(s) {
@@ -2113,13 +2135,15 @@
     });
   }
 
-  // 存好（交易完成）才 resolve
-  async function idbPut(key, value) {
+  // 一個交易裡寫入 puts（[key, value]）、刪掉 dels；交易完成才 resolve，不會只寫一半
+  async function idbTx(puts, dels = []) {
     if (!idb) idb = await idbOpen();
     if (!idb) throw new Error('IndexedDB 開不了');
     await new Promise((resolve, reject) => {
       const tx = idb.transaction(IDB_STORE, 'readwrite');
-      tx.objectStore(IDB_STORE).put(value, key);
+      const st = tx.objectStore(IDB_STORE);
+      for (const [k, v] of puts) st.put(v, k);
+      for (const k of dels) st.delete(k);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
       tx.onabort = () => reject(tx.error);
@@ -2135,12 +2159,19 @@
   // 存檔內容：陣列都是換新不改舊，所以這個快照之後不會再變
   const nbRecord = () => ({ app: 'TimingPad', version: 3, title: nb.title, items: nb.items, ink: packStrokes(nb.strokes) });
 
+  // 寫入目前這本白板，連同白板清單（標題、修改時間、搜尋用的文字、視角）
   function writeIdb() {
-    const rec = nbRecord();
+    const e = curEntry();
+    if (!e) return Promise.resolve();
+    e.title = nb.title;
+    e.updated = Date.now();
+    e.words = boardWords();
+    e.view = { ...ui.view };
+    const puts = [[boardKey(e.id), nbRecord()], [IDX_KEY, boards]];
     // 連線被系統關掉時重開再試一次
-    return idbPut(IDB_KEY, rec).catch(() => {
+    return idbTx(puts).catch(() => {
       idb = null;
-      return idbPut(IDB_KEY, rec);
+      return idbTx(puts);
     });
   }
 
@@ -2155,33 +2186,42 @@
     }
   }
 
+  // 回傳存檔的 Promise（沒有要存的就是已完成的 Promise）
   function nbSaveNow() {
     clearTimeout(nbSaveTimer);
-    if (!nbReady) return;
+    if (!nbReady || !nbDirty) return savePromise || Promise.resolve();
     unsavedSince = 0;
     if (!useIdb) {
-      saveLocal();
-      return;
+      nbDirty = !saveLocal();
+      return Promise.resolve();
     }
     if (saving) {
       saveAgain = true;
-      return;
+      return savePromise;
     }
     saving = true;
-    writeIdb()
-      .then(() => setStorageFull(false), () => setStorageFull(true))
+    nbDirty = false;
+    savePromise = writeIdb()
+      .then(() => setStorageFull(false), () => {
+        nbDirty = true;
+        setStorageFull(true);
+      })
       .finally(() => {
         saving = false;
+        savePromise = null;
         if (saveAgain) {
           saveAgain = false;
           nbSaveNow();
         }
       });
+    return savePromise;
   }
 
   // 停筆 0.8 秒才存；Pencil 按著的時候不存，免得寫字中途卡一下。
   // 一直沒停筆：超過 15 秒就改成等 0.35 秒的空檔（字和字之間），超過 60 秒就不等了
   function nbSaveSoon() {
+    nbDirty = true;
+    thumbDirty = true;
     clearTimeout(nbSaveTimer);
     if (!unsavedSince) unsavedSince = performance.now();
     const waited = performance.now() - unsavedSince;
@@ -2222,37 +2262,588 @@
     return fresh ? 'new' : 'old';
   }
 
+  // 讀白板清單。回傳剛搬好的第一本白板的 id（第一次開多本白板的版本時），其他情況回傳 null
   async function loadNotebook() {
     if (typeof indexedDB !== 'undefined') idb = await idbOpen();
     if (idb) {
+      let idx;
+      let rec;
       try {
-        const rec = await idbGet(IDB_KEY);
+        idx = await idbGet(IDX_KEY);
+        if (!Array.isArray(idx)) rec = await idbGet(IDB_KEY);
         useIdb = true;
-        if (rec) {
-          Object.assign(nb, normalizeNotebook({ title: rec.title, items: rec.items, strokes: rec.ink ? unpackStrokes(rec.ink) : [] }));
-          nbReady = true;
-          return;
-        }
       } catch {
         // 讀不出來就這次不用 IndexedDB，免得蓋掉裡面的筆記
         useIdb = false;
       }
+      if (useIdb && Array.isArray(idx)) {
+        boards = normalizeBoards(idx);
+        return null;
+      }
+      if (useIdb) {
+        // 原本的一本筆記（IndexedDB 或更舊的 localStorage）搬成第一本白板；
+        // 白板、清單與刪掉舊資料在同一個交易裡，不會只搬一半
+        if (rec) Object.assign(nb, normalizeNotebook({ title: rec.title, items: rec.items, strokes: rec.ink ? unpackStrokes(rec.ink) : [] }));
+        else loadLocal();
+        const now = Date.now();
+        const id = uid();
+        boards = [{ id, title: nb.title, created: now, updated: now, th: 0, words: '', view: { ...ui.view } }];
+        boardId = id;
+        boards[0].words = boardWords();
+        try {
+          await idbTx([[boardKey(id), nbRecord()], [IDX_KEY, boards]], rec ? [IDB_KEY] : []);
+          if (!rec) {
+            localStorage.removeItem(NB_KEY);
+            localStorage.removeItem(OLD_DOC_KEY);
+            localStorage.removeItem(OLD_SKETCH_KEY);
+          }
+          boardId = null;
+          return id;
+        } catch {
+          // 搬不進去：內容先留在畫面上，下次存檔再寫；舊資料沒刪，下次開啟會再搬一次
+          nbReady = true;
+          nbDirty = true;
+          thumbDirty = true;
+          ui.boardId = id;
+          ui.screen = 'board';
+          return null;
+        }
+      }
     }
     const from = loadLocal();
     nbReady = true;
-    if (useIdb) {
-      // 舊版存在 localStorage 的筆記搬進 IndexedDB；確定存好才刪掉 localStorage 裡的
-      try {
-        await writeIdb();
-        localStorage.removeItem(NB_KEY);
-        localStorage.removeItem(OLD_DOC_KEY);
-        localStorage.removeItem(OLD_SKETCH_KEY);
-      } catch { /* 下次開啟再搬 */ }
-    } else if (from !== 'nb' && saveLocal()) {
+    if (from !== 'nb' && saveLocal()) {
       localStorage.removeItem(OLD_DOC_KEY);
       localStorage.removeItem(OLD_SKETCH_KEY);
     }
+    return null;
   }
+
+  // =====================================================================
+  //  所有白板（首頁，版面仿無邊記）
+  // =====================================================================
+  const curEntry = () => boards.find((b) => b.id === boardId) || null;
+  const boardName = (b) => b.title || '未命名筆記';
+  const emptyRecord = (title) => ({ app: 'TimingPad', version: 3, title, items: [], ink: packStrokes([]) });
+  const thumbCache = new Map();   // id → 縮圖（data URL）；null 表示沒有縮圖
+  let galleryOpen = false;
+  let gSelecting = false;
+  const gPicked = new Set();
+  let opening = false;            // 正在打開白板，擋掉連點
+
+  function normalizeBoards(list) {
+    const seen = new Set();
+    const out = [];
+    for (const b of list) {
+      if (!b || typeof b.id !== 'string' || !b.id || seen.has(b.id)) continue;
+      seen.add(b.id);
+      const v = b.view;
+      out.push({
+        id: b.id,
+        title: String(b.title ?? ''),
+        created: Number.isFinite(b.created) ? b.created : 0,
+        updated: Number.isFinite(b.updated) ? b.updated : 0,
+        th: Number.isFinite(b.th) ? b.th : 0,
+        words: typeof b.words === 'string' ? b.words : '',
+        view: v && [v.x, v.y, v.k].every(Number.isFinite) ? { x: v.x, y: v.y, k: clamp(v.k, SK_MIN_K, SK_MAX_K) } : null,
+      });
+    }
+    return out;
+  }
+
+  // 搜尋用的文字：方塊與箭頭上的字、時序圖的標題、訊號名稱與 BUS 的值
+  function boardWords() {
+    const out = [];
+    for (const it of nb.items) {
+      if (it.t) out.push(it.t);
+      if (it.type === 'timing') {
+        out.push(it.doc.title);
+        for (const s of it.doc.signals) {
+          out.push(s.name);
+          if (s.segs) for (const g of s.segs) if (g.v) out.push(g.v);
+        }
+      }
+    }
+    return out.join(' ').replace(/\s+/g, ' ').slice(0, 4000);
+  }
+
+  function saveIndex() {
+    return idbTx([[IDX_KEY, boards]]).catch(() => alert('白板清單沒存進去，請再試一次。'));
+  }
+
+  // 等所有存檔做完；存不進去回傳 false
+  async function flushBoard() {
+    for (let i = 0; i < 4 && (saving || nbDirty); i++) await (saving ? savePromise : nbSaveNow());
+    return !saving && !nbDirty;
+  }
+
+  // ---------- 縮圖 ----------
+  const THUMB_W = 600;
+  const THUMB_H = 360;
+
+  async function makeThumb() {
+    const c = document.createElement('canvas');
+    c.width = THUMB_W;
+    c.height = THUMB_H;
+    const g = c.getContext('2d');
+    g.fillStyle = '#ffffff';
+    g.fillRect(0, 0, THUMB_W, THUMB_H);
+    const b = contentBounds();
+    if (b) {
+      await Promise.all(nb.items.map((it) => (it.type === 'timing' ? itemVisual(it).promise
+        : it.type === 'image' ? imageEntry(it.src).promise : null)));
+      const pad = 22;
+      const bw = Math.max(1, b.x1 - b.x0);
+      const bh = Math.max(1, b.y1 - b.y0);
+      const s = Math.min((THUMB_W - pad * 2) / bw, (THUMB_H - pad * 2) / bh, 1.5);
+      g.setTransform(s, 0, 0, s, (THUMB_W - bw * s) / 2 - b.x0 * s, (THUMB_H - bh * s) / 2 - b.y0 * s);
+      for (const it of nb.items) {
+        if (it.type === 'timing') paintItem(g, it, it.x, it.y, s, false);
+        else if (it.type === 'image') paintImage(g, it);
+      }
+      paintDiagram(g, getter(), () => true, null);
+      for (const st of nb.strokes) paintStroke(g, st);
+    }
+    return c.toDataURL('image/png');
+  }
+
+  let thumbBusy = null;
+  function saveThumb() {
+    if (!useIdb || !boardId || !thumbDirty) return thumbBusy || Promise.resolve();
+    if (thumbBusy) return thumbBusy;
+    const id = boardId;
+    thumbDirty = false;
+    thumbBusy = (async () => {
+      try {
+        const url = await makeThumb();
+        thumbCache.set(id, url);
+        const e = boards.find((x) => x.id === id);
+        if (e) e.th = Date.now();
+        await idbTx([[thumbKey(id), url], [IDX_KEY, boards]]);
+      } catch {
+        thumbDirty = true;
+      } finally {
+        thumbBusy = null;
+      }
+    })();
+    return thumbBusy;
+  }
+
+  // ---------- 打開、離開白板 ----------
+  // keepView：沿用現在的 ui.view（重新開 App 時回到上次看的位置）
+  async function openBoard(id, keepView) {
+    const e = boards.find((b) => b.id === id);
+    if (!e || opening) return false;
+    opening = true;
+    try {
+      if (boardId && !(await leaveBoard())) return false;
+      let data = { strokes: [], items: [] };
+      try {
+        const rec = await idbGet(boardKey(id));
+        if (rec) data = normalizeNotebook({ title: e.title, items: rec.items || [], strokes: rec.ink ? unpackStrokes(rec.ink) : [] });
+      } catch (err) {
+        alert(`打不開這本白板：${err && err.message ? err.message : err}`);
+        return false;
+      }
+      nb.title = e.title;
+      nb.strokes = data.strokes;
+      nb.items = data.items;
+      boardId = id;
+      nbHistory = [];
+      nbFuture = [];
+      lasso = null;
+      selId = null;
+      hover = null;
+      closePop();
+      nbDirty = false;
+      thumbDirty = !e.th || e.th < e.updated;
+      if (!e.words) e.words = boardWords();
+      nbReady = true;
+      ui.boardId = id;
+      ui.screen = 'board';
+      hideGallery();
+      baseDirty = true;
+      baseDirtyRect = null;
+      if (!keepView) {
+        if (e.view) ui.view = { ...e.view };
+        else ui.view = { x: 0, y: 0, k: 1 };
+        if (!e.view && (nb.items.length || nb.strokes.length)) fitView();
+      }
+      viewChanged();
+      renderRail();
+      updateHint();
+      saveUI();
+      return true;
+    } finally {
+      opening = false;
+    }
+  }
+
+  async function leaveBoard() {
+    if (!boardId) return true;
+    if (dlg.open) closeDialog();
+    if (isEditing()) closeEditor();
+    clearLasso();
+    selId = null;
+    closePop();
+    if (!(await flushBoard())) {
+      alert('這本白板還沒存進去，先留在這裡。可以從分享圖示的「儲存筆記檔」備份後再試一次。');
+      return false;
+    }
+    const e = curEntry();
+    if (e) e.view = { ...ui.view };
+    if (thumbDirty || thumbBusy) await saveThumb();
+    try {
+      await idbTx([[IDX_KEY, boards]]);
+    } catch { /* 下次存檔會再寫一次 */ }
+    nbReady = false;
+    boardId = null;
+    return true;
+  }
+
+  async function showGallery() {
+    if (!useIdb) {
+      alert('這個瀏覽器沒辦法存多本白板（IndexedDB 打不開），目前只能用這一本。');
+      document.body.classList.remove('gallery');
+      return;
+    }
+    if (!(await leaveBoard())) return;
+    galleryOpen = true;
+    ui.screen = 'gallery';
+    saveUI();
+    document.body.classList.add('gallery');
+    document.title = '所有白板 – TimingPad';
+    renderGallery();
+  }
+
+  function hideGallery() {
+    galleryOpen = false;
+    gSelecting = false;
+    gPicked.clear();
+    document.body.classList.remove('gallery', 'g-selecting');
+  }
+
+  // ---------- 新增、改名、複製、刪除 ----------
+  function nextUntitled() {
+    let n = 0;
+    for (const b of boards) {
+      const m = /^未命名\s*(\d+)$/.exec(b.title);
+      if (m) n = Math.max(n, Number(m[1]));
+    }
+    return `未命名 ${n + 1}`;
+  }
+
+  function freshId() {
+    let id = uid();
+    while (boards.some((b) => b.id === id)) id = uid();
+    return id;
+  }
+
+  // data：從筆記檔開成新白板時的內容 { title, strokes, items }
+  async function newBoard(data) {
+    if (!useIdb) {
+      clearNotebook();
+      return;
+    }
+    if (boardId && !(await leaveBoard())) return;
+    const now = Date.now();
+    const id = freshId();
+    const title = data && data.title ? data.title : nextUntitled();
+    const rec = data ? { app: 'TimingPad', version: 3, title, items: data.items, ink: packStrokes(data.strokes) } : emptyRecord(title);
+    const next = boards.concat([{ id, title, created: now, updated: now, th: 0, words: '', view: null }]);
+    try {
+      await idbTx([[boardKey(id), rec], [IDX_KEY, next]]);
+    } catch (err) {
+      alert(`開不了新的白板：${err && err.message ? err.message : err}`);
+      if (!boardId) showGallery();
+      return;
+    }
+    boards = next;
+    usedSinceLoad = true;
+    await openBoard(id);
+  }
+
+  function renameBoard(id) {
+    const e = boards.find((b) => b.id === id);
+    if (!e) return;
+    openDialog({
+      title: '重新命名',
+      html: `<div class="field"><label for="gRename">名稱</label>
+          <input id="gRename" type="text" value="${esc(e.title)}" placeholder="未命名筆記" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></div>`,
+      focus: '#gRename',
+      actions: [
+        { label: '取消' },
+        {
+          label: '完成',
+          primary: true,
+          cls: 'primary',
+          run: (root) => {
+            const t = root.querySelector('#gRename').value.trim();
+            if (t === e.title) return;
+            e.title = t;
+            usedSinceLoad = true;
+            saveIndex();
+            renderGallery();
+          },
+        },
+      ],
+    });
+  }
+
+  async function duplicateBoards(ids) {
+    const now = Date.now();
+    try {
+      for (const id of ids) {
+        const e = boards.find((b) => b.id === id);
+        if (!e) continue;
+        const rec = await idbGet(boardKey(id));
+        const thumb = e.th ? await idbGet(thumbKey(id)) : null;
+        const ne = {
+          ...e,
+          id: freshId(),
+          title: `${boardName(e)} 副本`,
+          created: now,
+          updated: now,
+          th: typeof thumb === 'string' ? now : 0,
+          view: e.view ? { ...e.view } : null,
+        };
+        const next = boards.concat([ne]);
+        const puts = [[boardKey(ne.id), rec ? { ...rec, title: ne.title } : emptyRecord(ne.title)], [IDX_KEY, next]];
+        if (typeof thumb === 'string') puts.push([thumbKey(ne.id), thumb]);
+        await idbTx(puts);
+        boards = next;
+        if (typeof thumb === 'string') thumbCache.set(ne.id, thumb);
+      }
+    } catch (err) {
+      alert(`複製失敗：${err && err.message ? err.message : err}`);
+    }
+    usedSinceLoad = true;
+    gSelecting = false;
+    gPicked.clear();
+    renderGallery();
+  }
+
+  // 刪除先從清單拿掉，8 秒內可以按「復原」；時間到（或 App 關掉）才真的刪掉內容
+  let pendingDel = null;   // { gone: [entry], timer }
+
+  function deleteBoards(ids) {
+    commitDeletes();
+    const gone = boards.filter((b) => ids.includes(b.id));
+    if (!gone.length) return;
+    boards = boards.filter((b) => !ids.includes(b.id));
+    usedSinceLoad = true;
+    gSelecting = false;
+    gPicked.clear();
+    saveIndex();
+    renderGallery();
+    pendingDel = { gone, timer: setTimeout(commitDeletes, 8000) };
+    $('#gToastMsg').textContent = gone.length === 1 ? `已刪除「${boardName(gone[0])}」` : `已刪除 ${gone.length} 本白板`;
+    $('#gToast').hidden = false;
+  }
+
+  function undoDelete() {
+    if (!pendingDel) return;
+    clearTimeout(pendingDel.timer);
+    boards = boards.concat(pendingDel.gone);
+    pendingDel = null;
+    $('#gToast').hidden = true;
+    saveIndex();
+    renderGallery();
+  }
+
+  function commitDeletes() {
+    if (!pendingDel) return;
+    clearTimeout(pendingDel.timer);
+    const ids = pendingDel.gone.map((b) => b.id);
+    pendingDel = null;
+    $('#gToast').hidden = true;
+    for (const id of ids) thumbCache.delete(id);
+    idbTx([], ids.flatMap((id) => [boardKey(id), thumbKey(id)])).catch(() => {});
+  }
+
+  // ---------- 畫面 ----------
+  // 日期照 iPad 的寫法：今天 晚上9:38、昨天 下午5:43、2026/8/10 上午11:22
+  function fmtWhen(ts) {
+    if (!ts) return '';
+    const d = new Date(ts);
+    const now = new Date();
+    const h = d.getHours();
+    const part = h < 6 ? '凌晨' : h < 12 ? '上午' : h < 13 ? '中午' : h < 18 ? '下午' : '晚上';
+    const time = `${part}${h % 12 === 0 ? 12 : h % 12}:${String(d.getMinutes()).padStart(2, '0')}`;
+    const day0 = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    if (ts >= day0) return `今天 ${time}`;
+    if (ts >= day0 - 864e5) return `昨天 ${time}`;
+    return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()} ${time}`;
+  }
+
+  const gList = $('#gList');
+  const G_ICON = {
+    grid: '<rect x="3.5" y="3.5" width="7" height="7" rx="1.8"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.8"/>' +
+      '<rect x="3.5" y="13.5" width="7" height="7" rx="1.8"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.8"/>',
+    list: '<path d="M9 6.5h11.5M9 12h11.5M9 17.5h11.5"/><circle cx="4.6" cy="6.5" r="1.1" class="fill"/>' +
+      '<circle cx="4.6" cy="12" r="1.1" class="fill"/><circle cx="4.6" cy="17.5" r="1.1" class="fill"/>',
+  };
+
+  function galleryItems() {
+    const q = $('#gSearch').value.trim().toLowerCase();
+    const list = boards.filter((b) => !q || `${boardName(b)} ${b.words}`.toLowerCase().includes(q));
+    return list.sort(ui.gSort === 'name'
+      ? (a, b) => boardName(a).localeCompare(boardName(b), 'zh-Hant', { numeric: true })
+      : (a, b) => b.updated - a.updated);
+  }
+
+  function renderGallery() {
+    const list = galleryItems();
+    gList.className = ui.gView === 'list' ? 'g-list' : 'g-grid';
+    gList.innerHTML = list.map((b) => `<div class="g-card${gPicked.has(b.id) ? ' picked' : ''}" data-id="${esc(b.id)}" role="button" tabindex="0">` +
+      '<div class="g-thumb"><img alt="" draggable="false"></div>' +
+      `<div class="g-meta"><div class="g-name">${esc(boardName(b))}</div><div class="g-date">${fmtWhen(b.updated)}</div></div>` +
+      '<span class="g-check" aria-hidden="true"></span></div>').join('');
+    gList.querySelectorAll('.g-card').forEach((el) => loadThumbInto(el.dataset.id, el.querySelector('img')));
+    const empty = $('#gEmpty');
+    empty.hidden = list.length > 0;
+    empty.textContent = boards.length ? '找不到符合的白板。' : '還沒有白板。按右上角的新增按鈕開一本。';
+    $('#gView svg').innerHTML = G_ICON[ui.gView];
+    document.body.classList.toggle('g-selecting', gSelecting);
+    $('#gSelect').textContent = gSelecting ? '完成' : '選取';
+    $('#gSelBar').hidden = !gSelecting;
+    $('#gSelCount').textContent = gPicked.size ? `已選取 ${gPicked.size} 本` : '點白板來選取';
+    $('#gSelBar').querySelectorAll('button').forEach((x) => { x.disabled = !gPicked.size; });
+  }
+
+  async function loadThumbInto(id, img) {
+    if (!thumbCache.has(id)) {
+      const e = boards.find((b) => b.id === id);
+      let url = null;
+      if (e && e.th) {
+        try {
+          url = await idbGet(thumbKey(id));
+        } catch { /* 沒有縮圖就留白 */ }
+      }
+      thumbCache.set(id, typeof url === 'string' ? url : null);
+    }
+    const url = thumbCache.get(id);
+    if (url) img.src = url;
+  }
+
+  function setGallery(key, value) {
+    ui[key] = value;
+    saveUI();
+    renderGallery();
+  }
+
+  function openViewMenu(anchor) {
+    const mark = (on, t) => `${on ? '✓' : '\u3000'}　${t}`;
+    openPop(anchor, [
+      { label: mark(ui.gView === 'grid', '圖像'), run: () => setGallery('gView', 'grid') },
+      { label: mark(ui.gView === 'list', '列表'), run: () => setGallery('gView', 'list') },
+      { label: mark(ui.gSort === 'date', '依修改日期排序'), run: () => setGallery('gSort', 'date') },
+      { label: mark(ui.gSort === 'name', '依名稱排序'), run: () => setGallery('gSort', 'name') },
+    ]);
+  }
+
+  function openCardMenu(card) {
+    const id = card.dataset.id;
+    if (!boards.some((b) => b.id === id)) return;
+    openPop(card.querySelector('.g-thumb'), [
+      { label: '打開', run: () => openBoard(id) },
+      { label: '重新命名', run: () => renameBoard(id) },
+      { label: '複製', run: () => duplicateBoards([id]) },
+      { label: '刪除', cls: 'danger', run: () => deleteBoards([id]) },
+    ]);
+  }
+
+  // 點卡片打開；長按（或按右鍵）叫出選單；選取模式下點一下是勾選
+  let lp = null;          // 長按：{ card, x, y, fired, timer }
+  let gSwallow = false;   // 選單開著時點下去只是關選單
+  window.addEventListener('pointerdown', (e) => {
+    gSwallow = galleryOpen && !pop.hidden && !pop.contains(e.target);
+  }, true);
+  gList.addEventListener('pointerdown', (e) => {
+    if (lp) clearTimeout(lp.timer);
+    lp = null;
+    const card = e.target.closest('.g-card');
+    if (!card || gSelecting || (e.pointerType === 'mouse' && e.button !== 0)) return;
+    const me = { card, x: e.clientX, y: e.clientY, fired: false, timer: 0 };
+    me.timer = setTimeout(() => {
+      if (lp !== me) return;
+      me.fired = true;
+      openCardMenu(card);
+    }, 480);
+    lp = me;
+  });
+  gList.addEventListener('pointermove', (e) => {
+    if (lp && !lp.fired && Math.hypot(e.clientX - lp.x, e.clientY - lp.y) > 10) {
+      clearTimeout(lp.timer);
+      lp = null;
+    }
+  });
+  for (const t of ['pointerup', 'pointercancel']) {
+    gList.addEventListener(t, () => {
+      if (lp && !lp.fired) {
+        clearTimeout(lp.timer);
+        if (t === 'pointercancel') lp = null;
+      }
+    });
+  }
+  gList.addEventListener('click', (e) => {
+    const card = e.target.closest('.g-card');
+    const fired = lp && lp.fired;
+    if (lp) clearTimeout(lp.timer);
+    lp = null;
+    if (!card) return;
+    if (gSwallow) {
+      gSwallow = false;
+      return;
+    }
+    if (fired) return;
+    const id = card.dataset.id;
+    if (gSelecting) {
+      if (gPicked.has(id)) gPicked.delete(id);
+      else gPicked.add(id);
+      renderGallery();
+      return;
+    }
+    openBoard(id);
+  });
+  gList.addEventListener('contextmenu', (e) => {
+    const card = e.target.closest('.g-card');
+    if (!card) return;
+    e.preventDefault();
+    if (gSelecting) return;
+    // 觸控長按可能同時觸發計時器與 contextmenu：只開一次，接著的 click 也不算
+    if (lp) {
+      clearTimeout(lp.timer);
+      if (lp.fired) return;
+      lp.fired = true;
+    }
+    openCardMenu(card);
+  });
+  gList.addEventListener('keydown', (e) => {
+    const card = e.target.closest('.g-card');
+    if (card && (e.key === 'Enter' || e.key === ' ')) {
+      e.preventDefault();
+      card.click();
+    }
+  });
+  $('#gNew').addEventListener('click', () => newBoard());
+  $('#gView').addEventListener('click', (e) => openViewMenu(e.currentTarget));
+  $('#gSelect').addEventListener('click', () => {
+    gSelecting = !gSelecting;
+    gPicked.clear();
+    renderGallery();
+  });
+  $('#gSearch').addEventListener('input', renderGallery);
+  $('#gSelBar').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-gs]');
+    if (!b || !gPicked.size) return;
+    if (b.dataset.gs === 'dup') duplicateBoards([...gPicked]);
+    else deleteBoards([...gPicked]);
+  });
+  $('#gUndo').addEventListener('click', undoDelete);
+  // 首頁上拖進檔案不要讓瀏覽器直接打開它
+  for (const t of ['dragover', 'drop']) $('#gallery').addEventListener(t, (e) => e.preventDefault());
+
 
   function pushNbHistory(entry) {
     usedSinceLoad = true;
@@ -4956,7 +5547,7 @@
   });
 
   document.addEventListener('paste', (e) => {
-    if (isEditing() || dlg.open) return;
+    if (isEditing() || dlg.open || galleryOpen) return;
     if (e.target && e.target.matches && e.target.matches('input, textarea, select')) return;
     const files = [...((e.clipboardData && e.clipboardData.items) || [])]
       .filter((i) => i.kind === 'file' && i.type.startsWith('image/'))
@@ -5784,7 +6375,7 @@
     zoomBtn.textContent = `${Math.round(V().k * 100)}%`;
     canvas.style.cursor = canvasCursor();
     $('#nbTitle').textContent = nb.title || '未命名筆記';
-    document.title = `${nb.title || '未命名筆記'} – TimingPad`;
+    document.title = galleryOpen ? '所有白板 – TimingPad' : `${nb.title || '未命名筆記'} – TimingPad`;
   }
 
   function canvasCursor() {
@@ -6045,7 +6636,8 @@
     openPop(anchor, items(), `開啟「只用 Pencil 畫圖」後，手指只用來捲動、縮放與點開時序圖。版本 v${APP_VERSION}`);
   }
 
-  function newNotebook() {
+  // 存不了多本白板的瀏覽器：新筆記就是清空這一本
+  function clearNotebook() {
     if (!nb.strokes.length && !nb.items.length && !nb.title) return;
     if (!confirm('開一份新筆記？目前的筆記會被清空（可以按復原找回來）。要保留的話，先用分享圖示的「儲存筆記檔」備份。')) return;
     nbCommit({ strokes: [], items: [] });
@@ -6159,7 +6751,7 @@
           <input id="nbTitleInput" type="text" value="${esc(nb.title)}" placeholder="未命名筆記" autocomplete="off"></div>
         <div class="menu-list">
           <button type="button" data-m="save">儲存筆記檔（.timingpad.json）</button>
-          <button type="button" data-m="open">開啟筆記檔</button>
+          <button type="button" data-m="open">開啟筆記檔（開成新的白板）</button>
         </div>
         <div class="muted small">筆記會自動存在這台裝置的瀏覽器裡；要備份或換裝置請用「儲存筆記檔」。<br>TimingPad v${APP_VERSION}</div>`,
       init: (root) => {
@@ -6182,6 +6774,13 @@
     if (!f) return;
     try {
       const loaded = normalizeNotebook(JSON.parse(await f.text()));
+      if (useIdb) {
+        // 開成一本新的白板，不蓋掉目前這本
+        const name = f.name.replace(/(\.timingpad)?\.json$/i, '');
+        await newBoard({ title: loaded.title || name, strokes: loaded.strokes, items: loaded.items });
+        if (boardId) flash('已開成一本新的白板。');
+        return;
+      }
       nbCommit({ strokes: loaded.strokes, items: loaded.items });
       nb.title = loaded.title;
       renderRail();
@@ -6218,7 +6817,8 @@
     $('#arrowBtn').addEventListener('click', () => setMode(ui.mode === 'arrow' ? 'select' : 'arrow'));
     $('#titleBtn').addEventListener('click', openMenu);
     $('#shareBtn').addEventListener('click', (e) => openShareMenu(e.currentTarget));
-    $('#newBtn').addEventListener('click', newNotebook);
+    $('#newBtn').addEventListener('click', () => newBoard());
+    $('#backBtn').addEventListener('click', () => showGallery());
     zoomBtn.addEventListener('click', (e) => openZoomMenu(e.currentTarget));
     $('#fitBtn').addEventListener('click', fitView);
     $('#gridBtn').addEventListener('click', () => {
@@ -6236,6 +6836,17 @@
   document.addEventListener('keydown', (e) => {
     if (dlg.open) return;
     if (e.target && e.target.matches && e.target.matches('input, textarea, select')) return;
+    if (galleryOpen) {
+      if (e.key === 'Escape') {
+        if (!pop.hidden) closePop();
+        else if (gSelecting) {
+          gSelecting = false;
+          gPicked.clear();
+          renderGallery();
+        }
+      }
+      return;
+    }
     const mod = e.ctrlKey || e.metaKey;
     const k = e.key.toLowerCase();
     if (mod && k === 's') {
@@ -6293,7 +6904,19 @@
   updateHint();
   if (firstRun) flash(notebookHint(), 9000);
   new ResizeObserver(resizeStage).observe(stage);
-  const nbLoaded = loadNotebook().then(() => {
+  // 上次停在首頁就先蓋上首頁，免得先閃一下空白的白板
+  if (ui.screen === 'gallery') document.body.classList.add('gallery');
+  const nbLoaded = loadNotebook().then(async (migrated) => {
+    if (useIdb && !boardId) {
+      // 回到上次的地方：首頁，或上次打開的那本白板（沒有就開最近改過的那本）
+      const recent = [...boards].sort((a, b) => b.updated - a.updated)[0];
+      const want = migrated ? boards.find((b) => b.id === migrated)
+        : ui.screen === 'gallery' ? null
+          : boards.find((b) => b.id === ui.boardId) || recent;
+      if (!want || !(await openBoard(want.id, want.id === migrated || want.id === ui.boardId))) await showGallery();
+    } else {
+      document.body.classList.remove('gallery');
+    }
     baseDirty = true;
     scheduleDraw();
     renderRail();
@@ -6303,9 +6926,13 @@
     if (isEditing()) syncEditor();
     nbSaveNow();
     saveUI();
+    if (thumbDirty && boardId) saveThumb();
   };
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushSave(); });
-  window.addEventListener('pagehide', flushSave);
+  window.addEventListener('pagehide', () => {
+    flushSave();
+    commitDeletes();
+  });
 
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 
@@ -6362,5 +6989,18 @@
     insertShape,
     diagramText,
     setMode,
+    get boards() { return boards; },
+    get boardId() { return boardId; },
+    get galleryOpen() { return galleryOpen; },
+    showGallery,
+    openBoard,
+    newBoard,
+    renameBoard,
+    duplicateBoards,
+    deleteBoards,
+    undoDelete,
+    commitDeletes,
+    makeThumb,
+    fmtWhen,
   };
 })();

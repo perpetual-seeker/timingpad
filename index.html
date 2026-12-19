@@ -21,7 +21,10 @@
 <div id="notebook">
   <header id="topbar">
     <div class="tb-side">
-      <button type="button" id="titleBtn" class="title-btn" title="筆記選單：改名、開檔、存檔">
+      <button type="button" id="backBtn" class="ic back" title="所有白板" aria-label="所有白板">
+        <svg viewBox="0 0 24 24"><path d="M14.5 5 7.5 12l7 7"/></svg>
+      </button>
+      <button type="button" id="titleBtn" class="title-btn" title="白板選單：改名、開檔、存檔">
         <span id="nbTitle">未命名筆記</span>
         <span class="chev"><svg viewBox="0 0 24 24"><path d="M7.5 10l4.5 4.5 4.5-4.5"/></svg></span>
       </button>
@@ -54,7 +57,7 @@
       <button type="button" id="shareBtn" class="ic" title="拷貝圖片、匯出、存檔" aria-label="分享">
         <svg viewBox="0 0 24 24"><path d="M12 3.5v11M8 7.5l4-4 4 4M8.5 10.5H6v10h12v-10h-2.5"/></svg>
       </button>
-      <button type="button" id="newBtn" class="ic" title="新筆記" aria-label="新筆記">
+      <button type="button" id="newBtn" class="ic" title="新增白板" aria-label="新增白板">
         <svg viewBox="0 0 24 24"><path d="M12.5 4H5.5A1.5 1.5 0 0 0 4 5.5v13A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V11.5"/><path d="M10 14l.7-3.1 7.6-7.6 2.4 2.4-7.6 7.6z"/></svg>
       </button>
     </div>
@@ -163,6 +166,37 @@
     </div>
     <div id="dropHint" class="drop-hint" hidden>放開就加入圖片</div>
     <div id="hint" class="toast" role="status" aria-live="polite"></div>
+  </div>
+</div>
+
+<!-- ================= 首頁：所有白板（版面仿無邊記） ================= -->
+<div id="gallery" aria-label="所有白板">
+  <header class="g-top">
+    <button type="button" id="gNew" class="ic" title="新增白板" aria-label="新增白板">
+      <svg viewBox="0 0 24 24"><path d="M12.5 4H5.5A1.5 1.5 0 0 0 4 5.5v13A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V11.5"/><path d="M10 14l.7-3.1 7.6-7.6 2.4 2.4-7.6 7.6z"/></svg>
+    </button>
+    <button type="button" id="gView" class="ic" title="顯示方式與排序" aria-label="顯示方式與排序">
+      <svg viewBox="0 0 24 24"></svg>
+    </button>
+    <button type="button" id="gSelect" class="g-text">選取</button>
+    <label class="g-search">
+      <svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></svg>
+      <input id="gSearch" type="search" placeholder="搜尋" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="search">
+    </label>
+  </header>
+  <div class="g-scroll">
+    <div class="g-head"><h1 class="g-title">所有白板</h1><span class="g-tip">長按白板可以改名、複製、刪除</span></div>
+    <div id="gList" class="g-grid"></div>
+    <div id="gEmpty" class="g-empty" hidden></div>
+  </div>
+  <div id="gSelBar" class="g-bar" hidden>
+    <span id="gSelCount"></span>
+    <button type="button" data-gs="dup">複製</button>
+    <button type="button" data-gs="del" class="danger">刪除</button>
+  </div>
+  <div id="gToast" class="g-bar" hidden role="status" aria-live="polite">
+    <span id="gToastMsg"></span>
+    <button type="button" id="gUndo">復原</button>
   </div>
 </div>
 
